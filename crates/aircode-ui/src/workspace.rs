@@ -21,8 +21,8 @@ use aircode_project::{Project, ProjectKind, RecommendedWatcher};
 use aircode_syntax::Language as SyntaxLanguage;
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    KeyBinding, MouseButton, PathPromptOptions, Rgba, ScrollHandle, Window, WindowControlArea,
-    actions, div, point, prelude::*, px,
+    KeyBinding, MouseButton, PathPromptOptions, Rgba, ScrollHandle, Window, actions, div, point,
+    prelude::*, px,
 };
 use project_chat_history::{
     ChatMessage as PersistedChatMessage, CompactionPlan, CompactionResult, ContextBudget,
@@ -42,6 +42,7 @@ use crate::{
     terminal_view::TerminalView,
     text_input::TextInput,
     theme::Theme,
+    window_frame::{TITLE_HEIGHT, custom_title, with_resize_handles},
 };
 
 const MAX_CONTEXT_BYTES: usize = 200_000;
@@ -313,10 +314,15 @@ fn preferred_right_from_client_x(client_x: f32, viewport_width: f32) -> f32 {
     (viewport - finite_or(client_x, viewport - RIGHT_MIN)).clamp(RIGHT_MIN, RIGHT_MAX)
 }
 
-fn terminal_height_from_client_y(client_y: f32, viewport_height: f32) -> f32 {
+fn max_terminal_height(viewport_height: f32, ai_visible: bool) -> f32 {
+    let reserved = if ai_visible { 400.0 } else { 220.0 };
+    (viewport_height - reserved).max(120.0)
+}
+
+fn terminal_height_from_client_y(client_y: f32, viewport_height: f32, ai_visible: bool) -> f32 {
     let viewport_height = finite_or(viewport_height, 640.0).max(0.0);
     let client_y = finite_or(client_y, viewport_height);
-    let maximum = (viewport_height - 220.0).max(120.0);
+    let maximum = max_terminal_height(viewport_height, ai_visible);
     (viewport_height - client_y - 28.0).clamp(120.0, maximum)
 }
 
@@ -700,78 +706,6 @@ struct ScrollbarDrag {
 
 enum PendingDiscard {
     CloseTab(Entity<DocumentView>),
-}
-
-#[cfg(windows)]
-fn start_window_drag(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    unsafe extern "system" {
-        fn ReleaseCapture() -> i32;
-        fn PostMessageW(
-            window: *mut std::ffi::c_void,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> i32;
-    }
-
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(handle) = handle.as_raw()
-    {
-        unsafe {
-            ReleaseCapture();
-            // SC_MOVE | HTCAPTION enters the native move loop after this entity
-            // callback returns. Unlike WM_NCLBUTTONDOWN, it does not synthesize
-            // another GPUI mouse-down with an invalid client coordinate.
-            PostMessageW(
-                handle.hwnd.get() as *mut std::ffi::c_void,
-                0x0112,
-                0xf012,
-                0,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn start_window_drag(_: &Window) {}
-
-#[cfg(windows)]
-fn toggle_maximize(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    unsafe extern "system" {
-        fn PostMessageW(
-            window: *mut std::ffi::c_void,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> i32;
-    }
-
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(handle) = handle.as_raw()
-    {
-        let command = if window.is_maximized() {
-            0xf120
-        } else {
-            0xf030
-        };
-        unsafe {
-            PostMessageW(
-                handle.hwnd.get() as *mut std::ffi::c_void,
-                0x0112,
-                command,
-                0,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn toggle_maximize(window: &Window) {
-    window.zoom_window();
 }
 
 pub struct Workspace {
@@ -2151,7 +2085,9 @@ impl Workspace {
         self.pending_tool = None;
         self.active_tool = None;
         self.activity = AgentActivity::default();
-        self.cancel = None;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
         self.status = error;
         self.persist_history(cx);
         cx.notify();
@@ -2545,39 +2481,10 @@ impl Workspace {
                 return;
             }
         };
-        let generation = self.generation;
         self.persist_history(cx);
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        self.cancel = Some(cancel.clone());
-        self.streaming = true;
+        self.cancel = Some(CancellationToken::new());
         self.status = format!("Connecting @{} ({})...", alias, config.kind.label());
-        let tools = (tools_enabled && self.project.is_some()).then(tool_definitions);
-        let client = self.client.clone();
-        self.agent_turn.begin_response();
-        let worker_sender = sender.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = client
-                .stream_chat_with_tools(&config, &key, &request_messages, tools, cancel, sender)
-                .await
-            {
-                let _ = worker_sender.send(StreamEvent::Error(error.to_string()));
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            while let Some(event) = receiver.recv().await {
-                if this
-                    .update(cx, |this, cx| {
-                        this.handle_stream_event(generation, event, cx)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        cx.notify();
+        self.launch_response(key, request_messages, tools_enabled, cx);
     }
 
     fn finish_response(&mut self, cx: &mut Context<Self>) {
@@ -2736,41 +2643,84 @@ impl Workspace {
         self.chat_scroll.scroll_to_bottom();
         self.chat_input.update(cx, |input, cx| input.clear(cx));
         self.generation += 1;
-        let generation = self.generation;
         self.persist_history(cx);
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        self.cancel = Some(cancel.clone());
-        self.streaming = true;
+        self.cancel = Some(CancellationToken::new());
         self.status = format!("Connecting to {}...", self.settings.provider.kind.label());
-        let config = self.settings.provider.clone();
-        self.current_config = config.clone();
-        let tools = self.project.is_some().then(tool_definitions);
+        self.current_config = self.settings.provider.clone();
+        self.launch_response(key, request_messages, true, cx);
+    }
+
+    fn launch_response(
+        &mut self,
+        key: ApiKey,
+        messages: Vec<ChatMessage>,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let config = self.current_config.clone();
+        let tools = (interactive && self.project.is_some()).then(tool_definitions);
         let client = self.client.clone();
+        let cancel = self
+            .cancel
+            .get_or_insert_with(CancellationToken::new)
+            .clone();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.streaming = true;
         self.agent_turn.begin_response();
-        let worker_sender = sender.clone();
         self.runtime.spawn(async move {
-            if let Err(error) = client
-                .stream_chat_with_tools(&config, &key, &request_messages, tools, cancel, sender)
-                .await
-            {
-                let _ = worker_sender.send(StreamEvent::Error(error.to_string()));
+            let result = if interactive {
+                client
+                    .stream_agent(&config, &key, &messages, tools, cancel, sender.clone())
+                    .await
+            } else {
+                client
+                    .stream_chat(&config, &key, &messages, cancel, sender.clone())
+                    .await
+            };
+            if let Err(error) = result {
+                let _ = sender.send(StreamEvent::Error(error.to_string()));
             }
         });
+        self.receive_worker_events(receiver, cx);
+        cx.notify();
+    }
+
+    fn receive_worker_events(
+        &self,
+        mut receiver: mpsc::UnboundedReceiver<StreamEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            while let Some(event) = receiver.recv().await {
-                if this
+            let mut batch = Vec::with_capacity(64);
+            while receiver.recv_many(&mut batch, 64).await != 0 {
+                let terminal = batch.iter().any(|event| {
+                    matches!(
+                        event,
+                        StreamEvent::Done | StreamEvent::Error(_) | StreamEvent::ToolResult { .. }
+                    )
+                });
+                let active = this
                     .update(cx, |this, cx| {
-                        this.handle_stream_event(generation, event, cx)
+                        for event in batch.drain(..) {
+                            this.handle_stream_event(generation, event, cx);
+                        }
+                        this.generation == generation
                     })
-                    .is_err()
-                {
-                    break;
+                    .unwrap_or(false);
+                if terminal || !active {
+                    return;
                 }
             }
+            // A dropped worker (including a task panic) must not leave the UI
+            // permanently busy. Never retry a tool with an unknown outcome.
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation && this.streaming {
+                    this.fail_turn(this.tr("agent_disconnected").into(), cx);
+                }
+            });
         })
         .detach();
-        cx.notify();
     }
 
     fn handle_stream_event(&mut self, generation: u64, event: StreamEvent, cx: &mut Context<Self>) {
@@ -2863,6 +2813,19 @@ impl Workspace {
                     self.status = format!("{tokens} tokens");
                 }
             }
+            StreamEvent::Resuming {
+                attempt,
+                max_attempts,
+            } => {
+                if self.activity.state == AgentActivityState::Generating {
+                    self.activity = AgentActivity::default();
+                }
+                self.agent_turn.restart_partial_response();
+                if let Some(entry) = self.chat.last_mut() {
+                    entry.reasoning.clear();
+                }
+                self.status = format!("{} {attempt}/{max_attempts}", self.tr("agent_resuming"));
+            }
             StreamEvent::Retrying {
                 attempt,
                 max_attempts,
@@ -2886,6 +2849,7 @@ impl Workspace {
             }
             StreamEvent::Done => match self.agent_turn.finish_response() {
                 ResponseEnd::Ignored => {}
+                ResponseEnd::Replayed => self.fail_turn(self.tr("agent_replayed").into(), cx),
                 ResponseEnd::ToolCalls => {
                     if let Some(entry) = self.chat.last_mut()
                         && entry.role == MessageRole::Assistant
@@ -3112,13 +3076,11 @@ impl Workspace {
         self.status = format!("Running {}...", call.name);
         self.streaming = true;
         self.tool_running = true;
-        let generation = self.generation;
         let cancel = self
             .cancel
             .get_or_insert_with(CancellationToken::new)
             .clone();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let worker_sender = sender.clone();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let call_id = call.id.clone();
         self.runtime.spawn(async move {
             let result = executor.execute_with_cancel(&action, &cancel).await;
@@ -3126,24 +3088,12 @@ impl Workspace {
                 Ok(output) => output,
                 Err(error) => format!("Tool error: {error}"),
             };
-            let _ = worker_sender.send(StreamEvent::ToolResult {
+            let _ = sender.send(StreamEvent::ToolResult {
                 call_id,
                 result: text,
             });
         });
-        cx.spawn(async move |this, cx| {
-            while let Some(event) = receiver.recv().await {
-                if this
-                    .update(cx, |this, cx| {
-                        this.handle_stream_event(generation, event, cx)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.receive_worker_events(receiver, cx);
     }
 
     fn complete_local_tool_error(
@@ -3195,40 +3145,8 @@ impl Workspace {
         self.chat
             .push(new_agent_entry(self.current_speaker.clone()));
         self.persist_history(cx);
-        let generation = self.generation;
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let cancel = self
-            .cancel
-            .get_or_insert_with(CancellationToken::new)
-            .clone();
-        self.streaming = true;
         self.status = "Waiting for the model...".into();
-        let config = self.current_config.clone();
-        let tools = self.project.is_some().then(tool_definitions);
-        let client = self.client.clone();
-        self.agent_turn.begin_response();
-        let worker_sender = sender.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = client
-                .stream_chat_with_tools(&config, &key, &messages, tools, cancel, sender)
-                .await
-            {
-                let _ = worker_sender.send(StreamEvent::Error(error.to_string()));
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            while let Some(event) = receiver.recv().await {
-                if this
-                    .update(cx, |this, cx| {
-                        this.handle_stream_event(generation, event, cx)
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.launch_response(key, messages, true, cx);
     }
 
     fn approve_pending_tool(&mut self, cx: &mut Context<Self>) {
@@ -3372,23 +3290,20 @@ impl Workspace {
         cx.notify();
     }
 
-    fn window_chrome(
-        &self,
-        _window: &mut Window,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn window_chrome(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
+            .flex_none()
             .items_center()
             .w_full()
-            .h(px(34.0))
+            .h(px(TITLE_HEIGHT))
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.surface)
             .child(
                 div()
                     .id("window-drag-area")
+                    .debug_selector(|| "qa-drag-area".into())
                     .flex()
                     .flex_1()
                     .items_center()
@@ -3396,13 +3311,18 @@ impl Workspace {
                     .min_w(px(0.0))
                     .h_full()
                     .pl_3()
-                    .when(!cfg!(windows), |this| {
-                        this.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |event, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, window, _| start_window_drag(window)),
-                    )
+                    .on_mouse_down(MouseButton::Right, |event, window, cx| {
+                        cx.stop_propagation();
+                        window.show_window_menu(event.position);
+                    })
                     .child(
                         div()
                             .flex()
@@ -3448,7 +3368,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.hover).text_color(theme.text))
                     .on_click(cx.listener(|_, _, window, cx| {
-                        toggle_maximize(window);
+                        window.zoom_window();
                         window.refresh();
                         cx.notify();
                     }))
@@ -3648,6 +3568,7 @@ impl Workspace {
             self.terminal_height = terminal_height_from_client_y(
                 event.position.y.into(),
                 window.viewport_size().height.into(),
+                self.state.ai_visible(),
             );
         } else if self.resizing.is_some() {
             self.window_width = window.viewport_size().width.into();
@@ -3871,14 +3792,19 @@ impl Workspace {
             .child(div().h(px(2.0)).w_full().my_auto().bg(theme.border))
     }
 
-    fn terminal_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn terminal_panel(
+        &self,
+        height: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let can_restart = self.terminal.read(cx).can_restart();
         div()
             .debug_selector(|| "qa-terminal_panel".to_owned())
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(self.terminal_height))
+            .h(px(height))
             .min_h(px(120.0))
             .min_w(px(0.0))
             .overflow_hidden()
@@ -4379,7 +4305,6 @@ impl Workspace {
                         let streaming = self.streaming;
                         self.chat
                             .iter()
-                            .cloned()
                             .enumerate()
                             .filter(|(_, entry)| chat_entry_visible(entry))
                             .map(|(index, entry)| {
@@ -4705,13 +4630,15 @@ impl Workspace {
             )
     }
 
-    fn backdrop(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn backdrop(&self, title_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("overlay-backdrop")
+            .debug_selector(|| "qa-backdrop".into())
             .absolute()
-            .top_0()
+            .top(px(title_height))
+            .bottom_0()
             .left_0()
-            .size_full()
+            .right_0()
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5217,11 +5144,16 @@ impl Workspace {
             })
     }
 
-    fn top_menu(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_menu(
+        &self,
+        title_height: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .debug_selector(|| "qa-top_menu".to_string())
             .absolute()
-            .top(px(74.0))
+            .top(px(title_height + 44.0))
             .right(px(8.0))
             .w(px(260.0))
             .flex()
@@ -5761,9 +5693,6 @@ impl Render for Workspace {
                     client: self.client.clone(),
                     config: self.settings.provider.clone(),
                 });
-        for tab in &self.tabs {
-            tab.update(cx, |view, _| view.configure_completion(completion.clone()));
-        }
         let theme = Theme::from_mode(self.state.theme);
         self.terminal
             .update(cx, |terminal, _| terminal.set_theme(theme));
@@ -5787,8 +5716,10 @@ impl Render for Workspace {
             }
         }
         self.overlay_was_open = overlay;
-        self.document
-            .update(cx, |view, _| view.set_read_only(overlay));
+        self.document.update(cx, |view, _| {
+            view.configure_completion(completion);
+            view.set_read_only(overlay);
+        });
         if let Some(target) = self.pending_focus.take() {
             let handle = match target {
                 FocusTarget::Document => self.document.read(cx).focus_handle(cx),
@@ -5805,6 +5736,13 @@ impl Render for Workspace {
             };
             window.focus(&handle);
         }
+        let show_title = custom_title(window);
+        let title_height = if show_title { TITLE_HEIGHT } else { 0.0 };
+        let viewport_height = f32::from(window.viewport_size().height);
+        let terminal_height = self.terminal_height.min(max_terminal_height(
+            viewport_height,
+            self.state.ai_visible(),
+        ));
         div()
             .relative()
             .flex()
@@ -5825,7 +5763,7 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_pointer_interaction(cx)),
             )
-            .child(self.window_chrome(window, theme, cx))
+            .when(show_title, |this| this.child(self.window_chrome(theme, cx)))
             .child(self.header(theme, cx))
             .child(
                 div()
@@ -5848,20 +5786,22 @@ impl Render for Workspace {
             )
             .when(self.terminal_visible, |this| {
                 this.child(self.terminal_resize_handle(theme, cx))
-                    .child(self.terminal_panel(theme, cx))
+                    .child(self.terminal_panel(terminal_height, theme, cx))
             })
             .child(self.status_bar(theme, cx))
             .when(self.offer_russian, |this| {
                 this.child(self.language_offer(theme, cx))
             })
-            .when(overlay, |this| this.child(self.backdrop(cx)))
+            .when(overlay, |this| this.child(self.backdrop(title_height, cx)))
             .when(self.state.palette_open, |this| {
                 this.child(self.command_palette(theme, cx))
             })
             .when(self.settings_open, |this| {
                 this.child(self.settings_panel(theme, cx))
             })
-            .when(self.menu_open, |this| this.child(self.top_menu(theme, cx)))
+            .when(self.menu_open, |this| {
+                this.child(self.top_menu(title_height, theme, cx))
+            })
             .when(self.clear_history_confirmation_open, |this| {
                 this.child(self.clear_history_panel(theme, cx))
             })
@@ -5872,6 +5812,7 @@ impl Render for Workspace {
                 self.pending_discard.is_some() || self.close_confirmation_open,
                 |this| this.child(self.unsaved_panel(theme, cx)),
             )
+            .map(|root| with_resize_handles(root, window))
     }
 }
 
@@ -5995,7 +5936,17 @@ fn empty_chat(theme: Theme, language: Language) -> impl IntoElement {
 }
 
 fn chat_display_content(entry: &ChatEntry, waiting: bool, language: Language) -> String {
-    if !entry.content.is_empty() {
+    if !entry.content.is_empty() && entry.state == ChatEntryState::Failed {
+        format!(
+            "{}\n\n{}: {}",
+            entry.content,
+            tr(language, "response_failed"),
+            entry
+                .error
+                .as_deref()
+                .unwrap_or(tr(language, "no_response"))
+        )
+    } else if !entry.content.is_empty() {
         entry.content.clone()
     } else if waiting {
         tr(language, "thinking").into()
@@ -6026,15 +5977,14 @@ fn task_state_label(language: Language, state: TaskState) -> &'static str {
 
 fn chat_message(
     index: usize,
-    entry: ChatEntry,
+    entry: &ChatEntry,
     waiting: bool,
     theme: Theme,
     language: Language,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let is_user = entry.role == MessageRole::User;
-    let content = entry.content.clone();
-    let display_content = chat_display_content(&entry, waiting, language);
+    let display_content = chat_display_content(entry, waiting, language);
     div()
         .flex()
         .flex_col()
@@ -6052,7 +6002,7 @@ fn chat_message(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted)
-                        .child(visible_speaker(&entry, language)),
+                        .child(visible_speaker(entry, language)),
                 )
                 .child(div().flex_1())
                 .child(
@@ -6067,8 +6017,12 @@ fn chat_message(
                         .text_color(theme.muted)
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.hover).text_color(theme.text))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(message) = this.chat.get(index) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    message.content.clone(),
+                                ));
+                            }
                         }))
                         .child(tr(language, "copy")),
                 )
@@ -6121,7 +6075,7 @@ fn chat_message(
                                 .text_color(theme.purple)
                                 .child(tr(language, "reasoning")),
                         )
-                        .child(entry.reasoning),
+                        .child(entry.reasoning.clone()),
                 )
             },
         )
@@ -6473,6 +6427,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn interrupted_stream_keeps_text_and_exits_busy_state_on_worker_loss(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        let cancel = CancellationToken::new();
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.streaming = true;
+                workspace.cancel = Some(cancel.clone());
+                workspace
+                    .chat
+                    .push(entry(MessageRole::Assistant, "", ChatEntryState::Active));
+                workspace.agent_turn.begin_response();
+                let (sender, receiver) = mpsc::unbounded_channel();
+                for event in [
+                    StreamEvent::ContentDelta("Первый ".into()),
+                    StreamEvent::ReasoningDelta("old".into()),
+                    StreamEvent::Resuming {
+                        attempt: 1,
+                        max_attempts: 2,
+                    },
+                    StreamEvent::ContentDelta("шаг".into()),
+                ] {
+                    sender.send(event).unwrap();
+                }
+                drop(sender);
+                workspace.receive_worker_events(receiver, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |workspace, _| {
+                assert!(!workspace.streaming && !workspace.tool_running);
+                assert!(cancel.is_cancelled());
+                let entry = workspace.chat.last().unwrap();
+                assert_eq!(entry.content, "Первый шаг");
+                assert!(entry.reasoning.is_empty());
+                assert_eq!(entry.state, ChatEntryState::Failed);
+                assert_eq!(
+                    entry.error.as_deref(),
+                    Some(workspace.tr("agent_disconnected"))
+                );
+            })
+        });
+    }
+
+    #[gpui::test]
     fn stop_button_cancels_and_ignores_late_stream_events(cx: &mut gpui::TestAppContext) {
         use gpui::{AvailableSpace, Modifiers, size};
 
@@ -6664,7 +6665,7 @@ mod tests {
                 workspace.team_queue = Some(queue);
                 workspace.streaming = true;
                 workspace.terminal_visible = true;
-                workspace.terminal_height = 240.0;
+                workspace.terminal_height = 680.0;
             })
         });
         cx.simulate_resize(size(px(960.0), px(640.0)));
@@ -6680,6 +6681,7 @@ mod tests {
             );
             let stop = cx.debug_bounds("send-button").unwrap();
             let terminal = cx.debug_bounds("qa-terminal_panel").unwrap();
+            assert!(terminal.size.height <= px(240.0));
             assert!(
                 stop.top() >= px(0.0) && stop.bottom() <= terminal.top(),
                 "{language:?}: Stop {stop:?}, terminal {terminal:?}"
@@ -7361,10 +7363,11 @@ mod tests {
 
     #[test]
     fn terminal_height_drag_is_bounded() {
-        assert_eq!(terminal_height_from_client_y(400.0, 900.0), 472.0);
-        assert_eq!(terminal_height_from_client_y(890.0, 900.0), 120.0);
-        assert_eq!(terminal_height_from_client_y(0.0, 900.0), 680.0);
-        assert!(terminal_height_from_client_y(f32::NAN, f32::NAN).is_finite());
+        assert_eq!(terminal_height_from_client_y(400.0, 900.0, true), 472.0);
+        assert_eq!(terminal_height_from_client_y(890.0, 900.0, true), 120.0);
+        assert_eq!(terminal_height_from_client_y(0.0, 900.0, false), 680.0);
+        assert_eq!(terminal_height_from_client_y(0.0, 900.0, true), 500.0);
+        assert!(terminal_height_from_client_y(f32::NAN, f32::NAN, true).is_finite());
     }
 
     #[gpui::test]
@@ -7384,7 +7387,7 @@ mod tests {
             assert_eq!(workspace.document.entity_id(), document.entity_id());
             assert_eq!(workspace.terminal.read(cx).status(), TerminalStatus::Failed);
 
-            workspace.terminal_height = terminal_height_from_client_y(400.0, 900.0);
+            workspace.terminal_height = terminal_height_from_client_y(400.0, 900.0, true);
             workspace.toggle_terminal(cx);
             assert!(!workspace.terminal_visible);
             assert!(workspace.settings_open);

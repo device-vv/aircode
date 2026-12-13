@@ -5,6 +5,7 @@ mod team;
 mod terminal_view;
 mod text_input;
 mod theme;
+mod window_frame;
 mod workspace;
 
 use std::path::PathBuf;
@@ -30,23 +31,33 @@ pub fn run() {
                 }
             })
             .map(PathBuf::from);
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let initial_size = cx
+            .primary_display()
+            .map(|display| window_frame::initial_size(display.bounds().size))
+            .unwrap_or(size(px(1440.0), px(900.0)));
+        let bounds = Bounds::centered(None, initial_size, cx);
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.0), px(640.0))),
+                    window_min_size: Some(size(px(960.0), px(640.0)).min(&initial_size)),
                     window_background: WindowBackgroundAppearance::Opaque,
-                    window_decorations: Some(WindowDecorations::Client),
+                    window_decorations: Some(if cfg!(target_os = "linux") {
+                        WindowDecorations::Client
+                    } else {
+                        WindowDecorations::Server
+                    }),
                     titlebar: Some(TitlebarOptions {
                         title: Some("AIRcode".into()),
-                        appears_transparent: true,
+                        appears_transparent: cfg!(target_os = "linux"),
                         traffic_light_position: None,
                     }),
                     app_id: Some("dev.aircode.desktop".into()),
                     ..Default::default()
                 },
                 |window, cx| {
+                    #[cfg(windows)]
+                    window_frame::windows::install(window);
                     let workspace = cx.new(Workspace::new);
                     if let Some(path) = project_path.clone() {
                         workspace.update(cx, |this, cx| this.open_project_path(path, cx));

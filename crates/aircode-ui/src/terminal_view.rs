@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use aircode_i18n::{Language, tr};
@@ -43,6 +44,7 @@ pub(crate) struct TerminalView {
     scroll_offset: usize,
     history_lines: usize,
     last_size: Option<TerminalSize>,
+    cached: Option<CachedGrid>,
     last_bounds: Option<Bounds<Pixels>>,
     last_cell_width: Pixels,
     last_cursor: (u16, u16),
@@ -62,6 +64,7 @@ impl TerminalView {
             scroll_offset: 0,
             history_lines: 0,
             last_size: None,
+            cached: None,
             last_bounds: None,
             last_cell_width: px(8.0),
             last_cursor: (0, 0),
@@ -103,6 +106,7 @@ impl TerminalView {
         self.scroll_offset = 0;
         self.history_lines = 0;
         self.last_size = None;
+        self.cached = None;
         self.ime_text.clear();
 
         let Some(cwd) = project_root else {
@@ -185,6 +189,7 @@ impl TerminalView {
         if generation != self.generation {
             return false;
         }
+        self.cached = None;
         if let Some(terminal) = &self.terminal
             && terminal.is_reader_closed()
         {
@@ -192,7 +197,7 @@ impl TerminalView {
             self.error = terminal.last_io_error();
         }
         cx.notify();
-        true
+        self.status == TerminalStatus::Running
     }
 
     fn status_text(&self) -> Option<String> {
@@ -450,8 +455,26 @@ struct TerminalElement {
     theme: Theme,
 }
 
+#[derive(PartialEq)]
+struct GridKey {
+    size: TerminalSize,
+    scroll: usize,
+    font: gpui::Font,
+    font_size: Pixels,
+    scale: f32,
+    foreground: gpui::Rgba,
+    background: gpui::Rgba,
+}
+
+struct CachedGrid {
+    key: GridKey,
+    lines: Rc<[ShapedLine]>,
+    cursor: terminal_lab::CursorSnapshot,
+}
+
+#[derive(Default)]
 struct PrepaintState {
-    lines: Vec<(u16, ShapedLine)>,
+    lines: Rc<[ShapedLine]>,
     cursor: Option<PaintQuad>,
 }
 
@@ -519,58 +542,74 @@ impl Element for TerminalElement {
             cell_width.into(),
         );
 
-        let mut snapshot = None;
-        let mut running = false;
+        let mut key = GridKey {
+            size: target_size,
+            scroll: self.terminal.read(cx).scroll_offset,
+            font: text_style.font(),
+            font_size,
+            scale: window.scale_factor(),
+            foreground: self.theme.text,
+            background: self.theme.window,
+        };
+        // The PTY update receiver invalidates this frame on new output.
+        // Unrelated editor or chat repaints can reuse all shaped rows without
+        // locking and copying the entire parser grid.
         self.terminal.update(cx, |view, _| {
             view.last_cell_width = cell_width;
-            if let Some(terminal) = &view.terminal {
-                if view.last_size != Some(target_size) {
-                    terminal.resize(target_size).ok();
+            let Some(terminal) = &view.terminal else {
+                return PrepaintState::default();
+            };
+            if view.cached.as_ref().is_none_or(|frame| frame.key != key) {
+                if view.status == TerminalStatus::Running
+                    && view.last_size != Some(target_size)
+                    && terminal.resize(target_size).is_ok()
+                {
                     view.last_size = Some(target_size);
                 }
                 let current = terminal.snapshot_at(view.scroll_offset);
                 view.history_lines = current.scrollback;
                 view.scroll_offset = current.scrollback_offset;
                 view.last_cursor = (current.cursor.row, current.cursor.column);
-                running = view.status == TerminalStatus::Running;
-                snapshot = Some(current);
+                key.scroll = view.scroll_offset;
+                key.size = current.size;
+                let lines = (0..current.size.rows())
+                    .map(|row| {
+                        let (text, runs) = shape_row(&current, row, &text_style, self.theme);
+                        window
+                            .text_system()
+                            .shape_line(text.into(), font_size, &runs, None)
+                    })
+                    .collect();
+                view.cached = Some(CachedGrid {
+                    key,
+                    lines,
+                    cursor: current.cursor,
+                });
             }
-        });
-
-        let Some(snapshot) = snapshot else {
-            return PrepaintState {
-                lines: Vec::new(),
-                cursor: None,
-            };
-        };
-        let mut lines = Vec::with_capacity(usize::from(snapshot.size.rows()));
-        let mut cursor = None;
-        for row in 0..snapshot.size.rows() {
-            let (text, runs) = shape_row(&snapshot, row, &text_style, self.theme);
-            let line = window
-                .text_system()
-                .shape_line(text.into(), font_size, &runs, None);
-            if running
-                && snapshot.cursor.visible
-                && snapshot.cursor.row == row
-                && snapshot.scrollback_offset == 0
-            {
-                cursor = Some(fill(
-                    Bounds::new(
-                        point(
-                            bounds.left()
-                                + px(TEXT_PADDING)
-                                + cell_width * f32::from(snapshot.cursor.column),
-                            bounds.top() + px(TEXT_PADDING + LINE_HEIGHT * f32::from(row)),
+            let frame = view.cached.as_ref().expect("frame rendered above");
+            let cursor = (view.status == TerminalStatus::Running
+                && frame.cursor.visible
+                && view.scroll_offset == 0)
+                .then(|| {
+                    fill(
+                        Bounds::new(
+                            point(
+                                bounds.left()
+                                    + px(TEXT_PADDING)
+                                    + cell_width * f32::from(frame.cursor.column),
+                                bounds.top()
+                                    + px(TEXT_PADDING + LINE_HEIGHT * f32::from(frame.cursor.row)),
+                            ),
+                            size(px(2.0), px(LINE_HEIGHT)),
                         ),
-                        size(px(2.0), px(LINE_HEIGHT)),
-                    ),
-                    self.theme.accent,
-                ));
+                        self.theme.accent,
+                    )
+                });
+            PrepaintState {
+                lines: frame.lines.clone(),
+                cursor,
             }
-            lines.push((row, line));
-        }
-        PrepaintState { lines, cursor }
+        })
     }
 
     fn paint(
@@ -589,10 +628,10 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.terminal.clone()),
             cx,
         );
-        for (row, line) in prepaint.lines.drain(..) {
+        for (row, line) in prepaint.lines.iter().enumerate() {
             let origin = point(
                 bounds.left() + px(TEXT_PADDING),
-                bounds.top() + px(TEXT_PADDING + LINE_HEIGHT * f32::from(row)),
+                bounds.top() + px(TEXT_PADDING + LINE_HEIGHT * row as f32),
             );
             let _ = line.paint(origin, px(LINE_HEIGHT), window, cx);
         }

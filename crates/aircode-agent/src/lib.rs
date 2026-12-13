@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,6 +16,9 @@ use tokio::{
 
 const DISCOVERY_LIMIT: usize = 500;
 const SEARCH_MATCH_LIMIT: usize = 100;
+const SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+// Leave space for the next offset inside the UI's 32,000-byte tool limit.
+const READ_PAGE_BYTES: usize = 30_000;
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 200_000;
@@ -127,13 +130,20 @@ impl AgentExecutor {
             }
             "read_file" => {
                 let path = self.resolve(&action_path(&action.arguments, "path", "")?, false)?;
-                let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-                Ok(truncate(&text, 200_000))
+                let arguments: Value =
+                    serde_json::from_str(&action.arguments).map_err(|e| e.to_string())?;
+                let offset = match arguments.get("offset_bytes") {
+                    None => 0,
+                    Some(value) => value
+                        .as_u64()
+                        .ok_or("offset_bytes must be a non-negative integer")?,
+                };
+                read_page(&path, offset).map_err(|error| error.to_string())
             }
             "search_text" => {
                 let query = action_string(&action.arguments, "query")?;
                 let base = self.resolve(&action_path(&action.arguments, "path", ".")?, false)?;
-                self.search(&base, &query)
+                self.search(&base, &query, cancel)
             }
             "write_file" => {
                 let path = self.resolve(&action_path(&action.arguments, "path", "")?, true)?;
@@ -419,7 +429,12 @@ impl AgentExecutor {
         }
     }
 
-    fn search(&self, base: &Path, query: &str) -> Result<String, String> {
+    fn search(
+        &self,
+        base: &Path,
+        query: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
         if query.is_empty() {
             return Err("Search query cannot be empty".into());
         }
@@ -427,20 +442,39 @@ impl AgentExecutor {
         self.walk(base, &mut files);
         let files_truncated = files.len() > DISCOVERY_LIMIT;
         let mut matches = Vec::new();
+        let mut skipped = 0;
+        let mut text = String::new();
         for path in files.into_iter().take(DISCOVERY_LIMIT) {
+            if cancel.is_cancelled() {
+                return Err(CANCELLED_ACTION.into());
+            }
             if !path.is_file() {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            text.clear();
+            if fs::File::open(&path)
+                .and_then(|file| file.take(SEARCH_FILE_BYTES + 1).read_to_string(&mut text))
+                .is_err()
+                || text.len() as u64 > SEARCH_FILE_BYTES
+            {
+                skipped += 1;
                 continue;
-            };
+            }
             for (index, line) in text.lines().enumerate() {
-                if line.contains(query) {
+                if index % 1024 == 0 && cancel.is_cancelled() {
+                    return Err(CANCELLED_ACTION.into());
+                }
+                if let Some(position) = line.find(query) {
+                    let mut start = position.saturating_sub(256);
+                    while !line.is_char_boundary(start) {
+                        start += 1;
+                    }
                     matches.push(format!(
-                        "{}:{}: {}",
+                        "{}:{}: {}{}",
                         self.relative(&path),
                         index + 1,
-                        line.trim()
+                        if start == 0 { "" } else { "..." },
+                        truncate(line[start..].trim(), 1024)
                     ));
                     if matches.len() >= SEARCH_MATCH_LIMIT {
                         matches.push(format!(
@@ -450,6 +484,9 @@ impl AgentExecutor {
                     }
                 }
             }
+        }
+        if skipped > 0 {
+            matches.push(format!("... [search skipped {skipped} unreadable, non-UTF-8 or over 2 MiB files; project inspection is incomplete. Use read_file for large text files.]"));
         }
         if files_truncated {
             matches.push(format!(
@@ -718,6 +755,41 @@ async fn terminate_process_tree(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
 }
 
+fn read_page(path: &Path, offset: u64) -> io::Result<String> {
+    if !path.is_file() {
+        return Err(io::Error::other("Expected a regular file"));
+    }
+    let mut file = fs::File::open(path)?;
+    if offset > file.metadata()?.len() {
+        return Err(io::Error::other(
+            "offset_bytes is beyond the end of the file",
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut page = Vec::with_capacity(READ_PAGE_BYTES + 1);
+    file.take(READ_PAGE_BYTES as u64 + 1)
+        .read_to_end(&mut page)?;
+    let more = page.len() > READ_PAGE_BYTES;
+    page.truncate(READ_PAGE_BYTES);
+    // Move a split UTF-8 character to the next page. Reject malformed input
+    // and offsets in the middle of a character instead of silently losing data.
+    if let Err(error) = std::str::from_utf8(&page) {
+        if !more || error.error_len().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+        page.truncate(error.valid_up_to());
+    }
+    let text =
+        String::from_utf8(page).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !more {
+        return Ok(text);
+    }
+    let next = offset + text.len() as u64;
+    Ok(format!(
+        "[Partial file. Continue with read_file offset_bytes={next}]\n{text}"
+    ))
+}
+
 fn action_string(arguments: &str, key: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(arguments).map_err(|error| error.to_string())?;
     value
@@ -796,7 +868,7 @@ fn truncate(text: &str, max: usize) -> String {
 pub fn tool_definitions() -> Value {
     let mut definitions = json!([
         {"type":"function","function":{"name":"list_files","description":"List up to 500 project files; truncated results mean inspection is incomplete","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":[]}}},
-        {"type":"function","function":{"name":"read_file","description":"Read a bounded excerpt of a UTF-8 project file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"read_file","description":"Read a UTF-8 project file. For partial files use the returned offset_bytes to continue. Read all pages before rewriting a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset_bytes":{"type":"integer","minimum":0}},"required":["path"]}}},
         {"type":"function","function":{"name":"search_text","description":"Search a bounded set of project files and matches; truncated results mean inspection is incomplete","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}}},
         {"type":"function","function":{"name":"write_file","description":"Create or replace a project file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
         {"type":"function","function":{"name":"create_directory","description":"Create a project directory","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
@@ -869,6 +941,55 @@ mod tests {
                 .is_err()
         );
         fs::remove_file(alias).unwrap();
+        cleanup_path(&root);
+    }
+
+    #[tokio::test]
+    async fn paged_utf8_reads_resume_without_gaps_and_reject_bad_offsets() {
+        let root = project("paged-utf8");
+        let prefix = "a".repeat(READ_PAGE_BYTES - 1);
+        let suffix = "🦀\r\nПривет";
+        fs::write(root.join("long.rs"), format!("{prefix}{suffix}")).unwrap();
+        let executor = AgentExecutor::new(&root).unwrap();
+        let read = |offset: i64| AgentAction {
+            name: "read_file".into(),
+            arguments: json!({"path":"long.rs", "offset_bytes":offset}).to_string(),
+        };
+        let first = executor.execute(&read(0)).await.unwrap();
+        let (header, content) = first.split_once('\n').unwrap();
+        assert!(header.contains(&format!("offset_bytes={}", prefix.len())));
+        assert_eq!(content, prefix);
+        assert_eq!(
+            executor.execute(&read(prefix.len() as i64)).await.unwrap(),
+            suffix
+        );
+        for offset in [-1, READ_PAGE_BYTES as i64, i64::MAX] {
+            assert!(executor.execute(&read(offset)).await.is_err());
+        }
+        cleanup_path(&root);
+    }
+
+    #[tokio::test]
+    async fn bounded_search_reports_skips_and_preserves_a_match_in_a_long_line() {
+        let root = project("search-budget");
+        fs::write(
+            root.join("long.rs"),
+            format!("{}needle{}", "界".repeat(4000), "x".repeat(5000)),
+        )
+        .unwrap();
+        fs::File::create(root.join("oversize.rs"))
+            .unwrap()
+            .set_len(SEARCH_FILE_BYTES + 10)
+            .unwrap();
+        let executor = AgentExecutor::new(&root).unwrap();
+        let action = AgentAction {
+            name: "search_text".into(),
+            arguments: json!({"query":"needle"}).to_string(),
+        };
+        let output = executor.execute(&action).await.unwrap();
+        assert!(output.contains("needle"));
+        assert!(output.contains("search skipped"));
+        assert!(output.len() < 2048);
         cleanup_path(&root);
     }
 

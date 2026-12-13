@@ -14,6 +14,9 @@ use crate::{ApiKey, ChatMessage, ProviderConfig, ToolCall, sse::SseDecoder};
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSIENT_RETRIES: usize = 2;
+const MAX_CONTINUATION_BYTES: usize = 16_000;
+const FINISH_GRACE: Duration = Duration::from_millis(500);
+const MAX_ERROR_BYTES: usize = 16 * 1024;
 const MAX_WRITE_PROGRESS_BYTES: usize = 16 * 1024;
 const WRITE_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -39,6 +42,10 @@ pub enum StreamEvent {
         result: String,
     },
     Usage(serde_json::Value),
+    Resuming {
+        attempt: u8,
+        max_attempts: u8,
+    },
     Retrying {
         attempt: u8,
         max_attempts: u8,
@@ -56,6 +63,9 @@ pub enum AiError {
     HttpStatus(u16, String),
     Protocol(String),
     Incomplete(String),
+    TokenLimit,
+    EmptyResponse,
+    MalformedTool,
     Cancelled,
 }
 
@@ -68,6 +78,9 @@ impl fmt::Display for AiError {
             Self::HttpStatus(status, message) => write!(formatter, "API error {status}: {message}"),
             Self::Protocol(message) => write!(formatter, "Invalid API response: {message}"),
             Self::Incomplete(message) => write!(formatter, "Incomplete AI response: {message}"),
+            Self::TokenLimit => formatter.write_str("Incomplete AI response: the provider stopped at its token limit. The text may be partial."),
+            Self::EmptyResponse => formatter.write_str("Incomplete AI response: the model returned no answer or tool action."),
+            Self::MalformedTool => formatter.write_str("Incomplete tool call. No actions from this response were executed."),
             Self::Cancelled => write!(formatter, "Request cancelled"),
         }
     }
@@ -141,6 +154,39 @@ impl AiClient {
         cancel: CancellationToken,
         events: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<(), AiError> {
+        self.stream_request(config, api_key, messages, tools, cancel, events, false)
+            .await
+    }
+
+    /// Only interactive agent turns may continue a partial answer. Inline
+    /// completions, summaries and structured team plans must remain atomic.
+    pub async fn stream_agent(
+        &self,
+        config: &ProviderConfig,
+        api_key: &ApiKey,
+        messages: &[ChatMessage],
+        tools: Option<serde_json::Value>,
+        cancel: CancellationToken,
+        events: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<(), AiError> {
+        self.stream_request(config, api_key, messages, tools, cancel, events, true)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared transport for strict and resumable requests"
+    )]
+    async fn stream_request(
+        &self,
+        config: &ProviderConfig,
+        api_key: &ApiKey,
+        messages: &[ChatMessage],
+        tools: Option<serde_json::Value>,
+        cancel: CancellationToken,
+        events: mpsc::UnboundedSender<StreamEvent>,
+        resumable: bool,
+    ) -> Result<(), AiError> {
         if config.model.trim().is_empty() {
             return Err(AiError::InvalidEndpoint(
                 "Enter a model ID before sending a message".into(),
@@ -156,10 +202,11 @@ impl AiClient {
                 "Only HTTP and HTTPS are supported".into(),
             ));
         }
-        let body = config.request_body_with_tools(messages, tools);
+        let mut body = config.request_body_with_tools(messages, tools);
         let mut attempt = 0usize;
+        let mut tail = String::new();
         loop {
-            let mut exposed = false;
+            let mut progress = StreamProgress::default();
             let result = self
                 .stream_once(
                     &endpoint,
@@ -168,28 +215,59 @@ impl AiClient {
                     config,
                     &cancel,
                     &events,
-                    &mut exposed,
+                    &mut progress,
                 )
                 .await;
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if !exposed && attempt < MAX_TRANSIENT_RETRIES && is_transient(&error) =>
-                {
-                    attempt += 1;
-                    let delay = self.timeouts.retry_base.saturating_mul(attempt as u32);
-                    let _ = events.send(StreamEvent::Retrying {
-                        attempt: attempt as u8,
-                        max_attempts: MAX_TRANSIENT_RETRIES as u8,
-                        delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-                    });
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(AiError::Cancelled),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
+            let Err(error) = result else { return Ok(()) };
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            if attempt >= MAX_TRANSIENT_RETRIES {
+                return Err(error);
+            }
+            let resume = resumable
+                && (matches!(
+                    error,
+                    AiError::TokenLimit | AiError::EmptyResponse | AiError::MalformedTool
+                ) || (progress.exposed && matches!(error, AiError::Transport(_))));
+            if !resume && (progress.exposed || !is_transient(&error)) {
+                return Err(error);
+            }
+            attempt += 1;
+            let delay = self.timeouts.retry_base.saturating_mul(attempt as u32);
+            let event = if resume {
+                // ToolCalls are published only on successful finalization. Discard
+                // any unfinished JSON and retain the original completed exchanges.
+                append_tail(&mut tail, &progress.tail);
+                let outbound = body["messages"]
+                    .as_array_mut()
+                    .expect("request message array");
+                outbound.truncate(messages.len());
+                let excerpt = if tail.trim().is_empty() {
+                    "The previous response was interrupted."
+                } else {
+                    tail.as_str()
+                };
+                outbound.push(serde_json::json!(ChatMessage::assistant(excerpt)));
+                outbound.push(serde_json::json!(ChatMessage::user(
+                    "The last response was interrupted. Continue the original task from the visible answer excerpt without repeating text. No tools from the interrupted response ran. If needed, issue fresh, complete, smaller calls. Do not repeat completed actions from earlier tool results. Respect all existing instructions and permissions."
+                )));
+                StreamEvent::Resuming {
+                    attempt: attempt as u8,
+                    max_attempts: MAX_TRANSIENT_RETRIES as u8,
                 }
-                Err(error) => return Err(error),
+            } else {
+                StreamEvent::Retrying {
+                    attempt: attempt as u8,
+                    max_attempts: MAX_TRANSIENT_RETRIES as u8,
+                    delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
+                }
+            };
+            let _ = events.send(event);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -206,7 +284,7 @@ impl AiClient {
         config: &ProviderConfig,
         cancel: &CancellationToken,
         events: &mpsc::UnboundedSender<StreamEvent>,
-        exposed: &mut bool,
+        progress: &mut StreamProgress,
     ) -> Result<(), AiError> {
         let response = tokio::select! {
             biased;
@@ -237,8 +315,8 @@ impl AiClient {
         if !status.is_success() {
             let message = tokio::select! {
                 _ = cancel.cancelled() => return Err(AiError::Cancelled),
-                text = response.text() => text
-                    .unwrap_or_else(|_| "No error details returned".into()),
+                text = tokio::time::timeout(self.timeouts.idle, error_details(response)) =>
+                    text.unwrap_or_else(|_| "No error details returned".into()),
             };
             let message = message.replace(api_key.expose(), "[REDACTED]");
             let message = match status.as_u16() {
@@ -263,10 +341,19 @@ impl AiClient {
         let mut received = 0usize;
         let mut finished = false;
         let mut last_progress = Instant::now();
-        let mut progress = WriteProgressState::default();
         loop {
-            let deadline = tokio::time::Instant::from_std(last_progress + self.timeouts.idle);
+            // Some providers keep the connection open after finish_reason.
+            // Give trailing usage a short window without waiting another 120s.
+            let idle = if finished {
+                FINISH_GRACE.min(self.timeouts.idle)
+            } else {
+                self.timeouts.idle
+            };
+            let deadline = tokio::time::Instant::from_std(last_progress + idle);
             if tokio::time::Instant::now() >= deadline {
+                if finished {
+                    break;
+                }
                 return Err(AiError::Transport(format!(
                     "The AI stream stalled for {} seconds",
                     self.timeouts.idle.as_secs_f32()
@@ -276,6 +363,9 @@ impl AiClient {
                 biased;
                 _ = cancel.cancelled() => return Err(AiError::Cancelled),
                 chunk = tokio::time::timeout_at(deadline, stream.next()) => {
+                    if finished && matches!(chunk, Err(_) | Ok(Some(Err(_)))) {
+                        break;
+                    }
                     chunk.map_err(|_| AiError::Transport(format!(
                         "The AI stream stalled for {} seconds",
                         self.timeouts.idle.as_secs_f32()
@@ -301,14 +391,9 @@ impl AiClient {
                     &mut tool_calls,
                     api_key.expose(),
                     &mut last_progress,
-                    exposed,
-                    &mut progress,
+                    progress,
                 )? {
-                    require_response_output(&tool_calls, &progress)?;
-                    emit_tool_calls(&mut tool_calls, events, exposed)?;
-                    *exposed = true;
-                    let _ = events.send(StreamEvent::Done);
-                    return Ok(());
+                    return finalize_response(&mut tool_calls, progress, events, cancel);
                 }
             }
             if closed {
@@ -316,30 +401,45 @@ impl AiClient {
             }
         }
         if !finished {
-            return Err(AiError::Protocol(
+            return Err(AiError::Transport(
                 "The stream ended before the response was complete".into(),
             ));
         }
-        require_response_output(&tool_calls, &progress)?;
-        emit_tool_calls(&mut tool_calls, events, exposed)?;
-        *exposed = true;
-        let _ = events.send(StreamEvent::Done);
-        Ok(())
+        finalize_response(&mut tool_calls, progress, events, cancel)
+    }
+}
+
+async fn error_details(response: reqwest::Response) -> String {
+    let mut buffer = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        if buffer.len() + chunk.len() > MAX_ERROR_BYTES {
+            return "Provider error details exceeded the size limit".into();
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+fn append_tail(tail: &mut String, delta: &str) {
+    tail.push_str(delta);
+    if tail.len() > MAX_CONTINUATION_BYTES {
+        let mut start = tail.len() - MAX_CONTINUATION_BYTES;
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        tail.drain(..start);
     }
 }
 
 fn is_transient(error: &AiError) -> bool {
     matches!(
         error,
-        AiError::Transport(_) | AiError::HttpStatus(408 | 429 | 502 | 503 | 504, _)
+        AiError::Transport(_) | AiError::HttpStatus(408 | 429 | 500 | 502 | 503 | 504, _)
     )
 }
 
 /// Forward one SSE payload. Returns true for the terminal `[DONE]` sentinel.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The decoder updates protocol and progress state together for each payload"
-)]
 fn forward_event(
     data: &str,
     events: &mpsc::UnboundedSender<StreamEvent>,
@@ -347,8 +447,7 @@ fn forward_event(
     tool_calls: &mut HashMap<usize, ToolCall>,
     api_key: &str,
     last_progress: &mut Instant,
-    exposed: &mut bool,
-    progress: &mut WriteProgressState,
+    progress: &mut StreamProgress,
 ) -> Result<bool, AiError> {
     if data.trim() == "[DONE]" {
         *finished = true;
@@ -365,24 +464,48 @@ fn forward_event(
         return Err(AiError::Protocol(message.replace(api_key, "[REDACTED]")));
     }
     if let Some(usage) = chunk.usage {
-        *exposed = true;
         let _ = events.send(StreamEvent::Usage(usage));
     }
     for choice in chunk.choices {
+        if *finished {
+            // Some providers attach an empty choice to the usage trailer.
+            if choice.finish_reason.is_none()
+                && choice.delta.as_ref().is_none_or(|delta| {
+                    delta.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                        && delta.content.as_ref().is_none_or(String::is_empty)
+                        && delta
+                            .reasoning_content
+                            .as_ref()
+                            .is_none_or(String::is_empty)
+                })
+            {
+                continue;
+            }
+            return Err(AiError::Protocol(
+                "Additional choice after finish_reason".into(),
+            ));
+        }
+        progress.expects_tools |= matches!(
+            choice.finish_reason.as_deref(),
+            Some("tool_calls" | "function_call")
+        );
         let Some(delta) = choice.delta else {
             check_finish_reason(choice.finish_reason, finished)?;
+            if *finished {
+                *last_progress = Instant::now();
+            }
             continue;
         };
-        if !delta.tool_calls.is_empty() {
-            *exposed = true;
-            merge_tool_calls(tool_calls, delta.tool_calls);
+        if let Some(calls) = delta.tool_calls.filter(|calls| !calls.is_empty()) {
+            progress.exposed = true;
+            merge_tool_calls(tool_calls, calls);
             *last_progress = Instant::now();
             emit_write_progress(tool_calls, events, progress);
         }
         if let Some(reasoning) = delta.reasoning_content
             && !reasoning.is_empty()
         {
-            *exposed = true;
+            progress.exposed = true;
             *last_progress = Instant::now();
             let _ = events.send(StreamEvent::ReasoningDelta(reasoning));
         }
@@ -390,11 +513,20 @@ fn forward_event(
             && !content.is_empty()
         {
             progress.has_content |= !content.trim().is_empty();
-            *exposed = true;
+            progress.exposed = true;
+            // Trim in chunks instead of shifting the whole buffer per token.
+            if progress.tail.len() + content.len() > MAX_CONTINUATION_BYTES * 2 {
+                append_tail(&mut progress.tail, &content);
+            } else {
+                progress.tail.push_str(&content);
+            }
             *last_progress = Instant::now();
             let _ = events.send(StreamEvent::ContentDelta(content));
         }
         check_finish_reason(choice.finish_reason, finished)?;
+        if *finished {
+            *last_progress = Instant::now();
+        }
     }
     Ok(false)
 }
@@ -408,10 +540,7 @@ fn check_finish_reason(reason: Option<String>, finished: &mut bool) -> Result<()
             *finished = true;
             Ok(())
         }
-        "length" => Err(AiError::Incomplete(
-            "the provider stopped at its token limit. The text above is partial; ask the model to continue or retry with a smaller request."
-                .into(),
-        )),
+        "length" => Err(AiError::TokenLimit),
         "content_filter" => Err(AiError::Incomplete(
             "the provider blocked the response with a content filter. The text above may be partial.".into(),
         )),
@@ -442,8 +571,7 @@ struct Choice {
 struct Delta {
     content: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<ToolCallDelta>,
+    tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Deserialize)]
@@ -456,8 +584,7 @@ struct ToolCallDelta {
 #[derive(Deserialize)]
 struct ToolFunctionDelta {
     name: Option<String>,
-    #[serde(default)]
-    arguments: String,
+    arguments: Option<String>,
 }
 
 fn merge_tool_calls(map: &mut HashMap<usize, ToolCall>, deltas: Vec<ToolCallDelta>) {
@@ -473,33 +600,46 @@ fn merge_tool_calls(map: &mut HashMap<usize, ToolCall>, deltas: Vec<ToolCallDelt
         if let Some(name) = delta.function.name {
             call.name = name;
         }
-        call.arguments.push_str(&delta.function.arguments);
+        if let Some(arguments) = delta.function.arguments {
+            call.arguments.push_str(&arguments);
+        }
     }
 }
 
 #[derive(Default)]
-struct WriteProgressState {
+struct StreamProgress {
+    exposed: bool,
+    expects_tools: bool,
+    tail: String,
     has_content: bool,
     last_emit: Option<Instant>,
     last_signature: Option<(String, String, usize, bool)>,
 }
 
-fn require_response_output(
-    calls: &HashMap<usize, ToolCall>,
-    progress: &WriteProgressState,
+fn finalize_response(
+    calls: &mut HashMap<usize, ToolCall>,
+    progress: &StreamProgress,
+    events: &mpsc::UnboundedSender<StreamEvent>,
+    cancel: &CancellationToken,
 ) -> Result<(), AiError> {
-    if !progress.has_content && calls.is_empty() {
-        return Err(AiError::Incomplete(
-            "the model returned no answer or tool action; the task was not completed".into(),
-        ));
+    if cancel.is_cancelled() {
+        return Err(AiError::Cancelled);
     }
+    if progress.expects_tools && calls.is_empty() {
+        return Err(AiError::MalformedTool);
+    }
+    if !progress.has_content && calls.is_empty() {
+        return Err(AiError::EmptyResponse);
+    }
+    emit_tool_calls(calls, events)?;
+    let _ = events.send(StreamEvent::Done);
     Ok(())
 }
 
 fn emit_write_progress(
     tool_calls: &HashMap<usize, ToolCall>,
     events: &mpsc::UnboundedSender<StreamEvent>,
-    state: &mut WriteProgressState,
+    state: &mut StreamProgress,
 ) {
     let Some((_, call)) = tool_calls
         .iter()
@@ -758,21 +898,21 @@ fn hex4(input: &str, start: usize) -> Option<u16> {
 fn emit_tool_calls(
     map: &mut HashMap<usize, ToolCall>,
     events: &mpsc::UnboundedSender<StreamEvent>,
-    exposed: &mut bool,
 ) -> Result<(), AiError> {
     let mut calls = map.drain().collect::<Vec<_>>();
     calls.sort_by_key(|(index, _)| *index);
     let calls = calls.into_iter().map(|(_, call)| call).collect::<Vec<_>>();
-    if calls
-        .iter()
-        .any(|call| call.id.trim().is_empty() || call.name.trim().is_empty())
-    {
-        return Err(AiError::Protocol(
-            "A tool call is missing its id or function name".into(),
-        ));
+    if calls.iter().any(|call| {
+        call.id.trim().is_empty()
+            || call.name.trim().is_empty()
+            || !matches!(
+                serde_json::from_str::<serde_json::Value>(&call.arguments),
+                Ok(serde_json::Value::Object(_))
+            )
+    }) {
+        return Err(AiError::MalformedTool);
     }
     if !calls.is_empty() {
-        *exposed = true;
         let _ = events.send(StreamEvent::ToolCalls(calls));
     }
     Ok(())
@@ -789,8 +929,7 @@ fn assert_tool_call_protocol_errors() {
         },
     )]);
     let (sender, _) = mpsc::unbounded_channel();
-    let mut exposed = false;
-    assert!(emit_tool_calls(&mut calls, &sender, &mut exposed).is_err());
+    assert!(emit_tool_calls(&mut calls, &sender).is_err());
 }
 
 #[cfg(test)]
@@ -919,6 +1058,237 @@ mod tests {
 
     fn key() -> ApiKey {
         ApiKey::new("sk-test-secret".into()).unwrap()
+    }
+
+    async fn scripted_streams(
+        bodies: Vec<&str>,
+    ) -> (
+        ProviderConfig,
+        tokio::task::JoinHandle<Vec<serde_json::Value>>,
+    ) {
+        let bodies = bodies.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for body in bodies {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let request = read_request(&mut socket).await;
+                let (_, payload) = request.split_once("\r\n\r\n").unwrap();
+                requests.push(serde_json::from_str(payload).unwrap());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (
+            ProviderConfig {
+                base_url: format!("http://{address}/v1"),
+                ..ProviderConfig::default()
+            },
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn agent_recovers_partial_text_in_the_same_turn_and_preserves_completed_tools() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Привет \"}}]}\n\n";
+        let second = "data: {\"choices\":[{\"delta\":{\"content\":\"из \"},\"finish_reason\":\"length\"}]}\n\n";
+        let last = "data: {\"choices\":[{\"delta\":{\"content\":\"Rust\",\"tool_calls\":null},\"finish_reason\":\"stop\"}]}\n\n";
+        let (config, server) = scripted_streams(vec![first, second, last]).await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let messages = vec![
+            ChatMessage::user("Check this file"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                String::new(),
+                &[ToolCall {
+                    id: "previous".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool_result("previous", "contents"),
+        ];
+        AiClient::new()
+            .unwrap()
+            .stream_agent(
+                &config,
+                &key(),
+                &messages,
+                Some(serde_json::json!([])),
+                CancellationToken::new(),
+                sender,
+            )
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["messages"][3]["content"], "Привет ");
+        assert_eq!(requests[2]["messages"][3]["content"], "Привет из ");
+        assert_eq!(requests[2]["messages"][2]["tool_call_id"], "previous");
+        assert_eq!(requests[2]["messages"].as_array().unwrap().len(), 5);
+        let mut events = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ContentDelta("Привет ".into()),
+                StreamEvent::Resuming {
+                    attempt: 1,
+                    max_attempts: 2
+                },
+                StreamEvent::ContentDelta("из ".into()),
+                StreamEvent::Resuming {
+                    attempt: 2,
+                    max_attempts: 2
+                },
+                StreamEvent::ContentDelta("Rust".into()),
+                StreamEvent::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_batch_does_not_dispatch_even_its_valid_first_call() {
+        let batch = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"old\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"bad\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\"}}]}}]}\n\n";
+        let valid = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fresh\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let missing = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        for interrupted in [batch, &format!("{batch}data: [DONE]\n\n")[..], missing] {
+            let (config, server) = scripted_streams(vec![interrupted, valid]).await;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            AiClient::new()
+                .unwrap()
+                .stream_agent(
+                    &config,
+                    &key(),
+                    &[ChatMessage::user("check")],
+                    Some(serde_json::json!([])),
+                    CancellationToken::new(),
+                    sender,
+                )
+                .await
+                .unwrap();
+            let requests = server.await.unwrap();
+            assert!(!requests[1]["messages"].to_string().contains("run_command"));
+            assert!(matches!(
+                receiver.recv().await,
+                Some(StreamEvent::Resuming { .. })
+            ));
+            assert!(
+                matches!(receiver.recv().await, Some(StreamEvent::ToolCalls(calls)) if calls.len() == 1 && calls[0].id == "fresh")
+            );
+            assert_eq!(receiver.recv().await, Some(StreamEvent::Done));
+            assert_eq!(receiver.recv().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_agent_responses_are_bounded_and_filter_is_final() {
+        let empty = "data: [DONE]\n\n";
+        let filter = "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\n";
+        for (bodies, retries) in [(vec![empty; 3], 2), (vec![filter], 0)] {
+            let (config, server) = scripted_streams(bodies).await;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let err = AiClient::new()
+                .unwrap()
+                .stream_agent(
+                    &config,
+                    &key(),
+                    &[ChatMessage::user("check")],
+                    None,
+                    CancellationToken::new(),
+                    sender,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                AiError::EmptyResponse | AiError::Incomplete(_)
+            ));
+            assert_eq!(server.await.unwrap().len(), retries + 1);
+            let mut actual = 0;
+            while let Some(event) = receiver.recv().await {
+                assert!(matches!(event, StreamEvent::Resuming { .. }));
+                actual += 1;
+            }
+            assert_eq!(actual, retries);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_recovery_never_starts_another_request() {
+        let (config, server) = scripted_streams(vec!["data: [DONE]\n\n"]).await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let mut client = AiClient::new().unwrap();
+        client.timeouts.retry_base = Duration::from_secs(3);
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            client
+                .stream_agent(&config, &key(), &[], None, cancel, sender)
+                .await
+        });
+        assert!(matches!(
+            receiver.recv().await,
+            Some(StreamEvent::Resuming { .. })
+        ));
+        stop.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(AiError::Cancelled)
+        ));
+        assert_eq!(server.await.unwrap().len(), 1);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_finish_does_not_wait_for_socket_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let config = ProviderConfig {
+            base_url: format!("http://{address}/v1"),
+            ..ProviderConfig::default()
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            AiClient::new().unwrap().stream_chat(
+                &config,
+                &key(),
+                &[],
+                CancellationToken::new(),
+                sender,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            receiver.recv().await,
+            Some(StreamEvent::ContentDelta("done".into()))
+        );
+        assert!(matches!(receiver.recv().await, Some(StreamEvent::Usage(_))));
+        assert_eq!(receiver.recv().await, Some(StreamEvent::Done));
+        task.abort();
     }
 
     #[test]
@@ -1317,7 +1687,10 @@ mod tests {
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
                 .await
                 .unwrap_err();
-            assert!(matches!(&error, AiError::Incomplete(_)));
+            assert!(matches!(
+                &error,
+                AiError::TokenLimit | AiError::Incomplete(_)
+            ));
             assert!(error.to_string().contains(expected), "{error}");
             let mut events = Vec::new();
             while let Some(event) = receiver.recv().await {
@@ -1348,7 +1721,7 @@ mod tests {
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
                 .await
                 .unwrap_err();
-            assert!(matches!(error, AiError::Incomplete(_)));
+            assert!(matches!(error, AiError::EmptyResponse));
             while let Some(event) = receiver.recv().await {
                 assert!(!matches!(
                     event,

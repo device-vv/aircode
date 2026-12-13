@@ -166,6 +166,13 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "agent_output") => "AI output",
         (Language::English, "agent_denied") => "The user denied this action.",
         (Language::English, "agent_retrying") => "Transient connection issue; retrying",
+        (Language::English, "agent_resuming") => "Continuing interrupted response",
+        (Language::English, "agent_replayed") => {
+            "The model kept repeating completed actions. Duplicates were skipped."
+        }
+        (Language::English, "agent_disconnected") => {
+            "Agent stopped unexpectedly. Check the latest changes before retrying."
+        }
         (Language::English, "proposed_content") => "Proposed content (not written)",
         (Language::English, "streaming_preview") => "Streamed proposal in progress (not written)",
         (Language::English, "agent_preview_truncated") => {
@@ -359,6 +366,13 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "agent_output") => "Вывод ИИ",
         (Language::Russian, "agent_denied") => "Пользователь запретил это действие.",
         (Language::Russian, "agent_retrying") => "Временная ошибка соединения; повторная попытка",
+        (Language::Russian, "agent_resuming") => "Продолжаю прерванный ответ",
+        (Language::Russian, "agent_replayed") => {
+            "Модель повторно запросила выполненные действия. Повторы пропущены."
+        }
+        (Language::Russian, "agent_disconnected") => {
+            "Агент неожиданно остановился. Проверьте последние изменения перед повтором."
+        }
         (Language::Russian, "proposed_content") => "Предлагаемое содержимое (не записано)",
         (Language::Russian, "streaming_preview") => {
             "Потоковый предпросмотр создаётся (не записано)"
@@ -494,6 +508,9 @@ mod tests {
             "ai_badge",
             "agent_proposed",
             "agent_generating",
+            "agent_resuming",
+            "agent_replayed",
+            "agent_disconnected",
             "agent_running",
             "agent_finished",
             "agent_conflict",

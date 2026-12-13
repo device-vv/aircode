@@ -33,8 +33,8 @@ Each archive has a `.sha256` file. The builds are **unsigned** and portable; Rus
 - Chat and draft are saved per project. Clearing a conversation requires confirmation. Large conversations may be sent to the configured provider for automatic summarization; the visible history remains available.
 - Named provider profiles can be attached to a project for explicit multi-agent assignments or leader-planned shared tasks. Agents run sequentially with the existing permission controls, and visible chats can be exported as Markdown snapshots.
 - Project, editor, and agent panels with draggable splitters and saved widths.
-- Custom AIRcode title bar and application icon; working minimize, maximize/restore, and close controls. No console window on Windows.
-- Non-blocking file/folder dialogs and title-bar dragging across monitors, with repeated Windows window-state stress validation.
+- Windows and macOS use native title bars. On Linux, AIRcode delegates dragging and resizing to the window manager and provides edge and corner grips for client-side decorations.
+- The initial window size follows the display size. The terminal leaves room for the agent controls when the window shrinks.
 - English and Russian interfaces. English is the default; Russian-system users are offered a one-time language switch.
 - Streaming AI chat with collapsible reasoning, cancellation, message copying, and context menus for cut/copy/paste/select all.
 - Optional document or selection context, limited to 200 KB per request.
@@ -42,7 +42,8 @@ Each archive has a `.sha256` file. The builds are **unsigned** and portable; Rus
 - Agent commands now default to a 120-second timeout (bounded to 1–600 seconds), drain and cap output, stop the process tree on cancellation/timeout, use normalized Windows paths, and run without console windows. Commands are still never executed until the active permission mode permits them.
 - The project tree and editor show the current AI file, highlighted parent folders, a compact **AI** badge, and completed-write markers without stealing focus. Proposed write content is shown only after the complete tool call and is clearly labelled as not written.
 - Successful agent writes refresh clean open tabs, including inactive tabs. Dirty user buffers are preserved and reported as conflicts instead of being replaced.
-- AI streams distinguish normal completion from token-limit, content-filter, error, truncated, and stalled responses. Bounded transient retries occur only before any text or tool action has been exposed.
+- Interactive chat can make up to two extra requests per response after a temporary failure, interruption, output limit, empty reply, or incomplete tool call. Your provider may charge for them. Partial text stays visible. Incomplete tool batches are discarded and the usual permissions apply to fresh calls. Stop cancels pending retries.
+- The agent can read UTF-8 files in pages of up to 30,000 bytes. Project search reports files skipped due to read errors, invalid UTF-8 or the 2 MiB per-file limit.
 - Three permission modes: **Ask every action**, **Ask important only**, and **Full access**. Approval includes bounded arguments, proposed write content, and a diff. An activity log records commands, tool calls, and bounded output.
 - Light and dark themes, native Kimi Code support, and custom OpenAI-compatible providers.
 
@@ -213,8 +214,8 @@ AIRcode объединяет нативный GPUI-редактор, дерев�
 - Чат и черновик сохраняются отдельно для каждого проекта. Полная очистка требует подтверждения. Большая переписка может автоматически отправляться провайдеру для сжатия; видимая история остаётся доступной.
 - Именованные профили провайдеров можно подключать к проекту для явных заданий нескольким агентам или общей задачи с планом лидера. Агенты работают последовательно с прежними разрешениями, а видимый чат экспортируется в Markdown.
 - Панели проекта, редактора и агента с изменяемой шириной и сохранением размеров.
-- Фирменная строка заголовка и иконка, рабочие сворачивание, разворачивание/восстановление и закрытие. Консоль Windows не открывается.
-- Неблокирующие диалоги файлов/папок и перетаскивание окна между мониторами; повторные стресс-проверки состояния окна Windows.
+- В Windows и macOS используется системный заголовок. В Linux перемещением окна и изменением его размера управляет оконный менеджер. Когда рамку рисует AIRcode, окно можно растянуть за края и углы.
+- При запуске учитывается размер экрана. При уменьшении окна терминал оставляет место для кнопок агента.
 - Английский и русский интерфейсы. По умолчанию английский; при русской системе предлагается однократное переключение.
 - Потоковый чат, сворачиваемые рассуждения, остановка, копирование сообщений и контекстное меню вырезания/копирования/вставки/выделения.
 - Контекст документа или выделения по выбору пользователя, до 200 КБ на запрос.
@@ -222,7 +223,8 @@ AIRcode объединяет нативный GPUI-редактор, дерев�
 - Команды агента по умолчанию имеют тайм-аут 120 секунд (1–600 секунд), ограниченный буфер вывода, остановку дерева процессов при отмене/тайм-ауте, нормализованные пути Windows и запуск без консольных окон. Команда не выполняется, пока этого не разрешит режим доступа.
 - Дерево проекта и редактор показывают текущий файл ИИ, подсвеченные родительские папки, компактный бейдж **ИИ** и отметки завершённой записи, не забирая фокус. Предлагаемое содержимое показывается только после полного вызова и явно помечается как незаписанное.
 - После успешной записи агента чистые открытые вкладки, включая неактивные, перезагружаются. Несохранённые буферы не перезаписываются и отображаются как конфликт.
-- Потоки ИИ различают нормальное завершение, лимит токенов, content filter, ошибку, обрыв и зависание. Ограниченные повторные попытки выполняются только до появления текста или действия инструмента.
+- При временной ошибке, обрыве связи, достижении лимита вывода, пустом ответе или неполном вызове инструмента чат может отправить до двух дополнительных запросов на один ответ. Провайдер может брать за них плату. Полученный текст остаётся в чате. Неполная группа действий отбрасывается, новые действия проходят обычную проверку разрешений. Кнопка остановки отменяет и ожидающие повторы.
+- Агент читает файлы UTF-8 частями до 30 000 байт. Поиск сообщает о файлах, которые пропущены из-за ошибки чтения, некорректной кодировки или размера свыше 2 МиБ.
 - Три режима: **Спрашивать каждое действие**, **Спрашивать только важное**, **Полный доступ**. Перед записью показываются ограниченные аргументы, предлагаемое содержимое и diff. Журнал содержит команды, вызовы и ограниченный вывод.
 - Светлая и тёмная темы, нативный Kimi Code и пользовательские OpenAI-совместимые провайдеры.
 
