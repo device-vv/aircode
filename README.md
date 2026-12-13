@@ -9,21 +9,21 @@
 
 ## English
 
-AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.3** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
+AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.4** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
 
 No Electron, embedded browser, CLI agent, or protocol-translating proxy is used. API keys stay in the operating system's credential store.
 
-### Download v0.3.3
+### Download v0.3.4
 
-Download from the [v0.3.3 release](https://github.com/device-vv/aircode/releases/tag/v0.3.3):
+Choose your archive on the [v0.3.4 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.4).
 
 - `aircode-windows-x86_64.zip` — extract and run `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — extract and run `./aircode` on a Linux x86_64 desktop with the same fontconfig, FreeType, Wayland, and X11 libraries used by CI.
 - `aircode-macos-arm64.tar.gz` — extract and run `./aircode` on Apple-silicon macOS.
 
-Each archive has a `.sha256` file. The builds are **unsigned** and portable; Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow builds and tests the Linux and macOS archives, but their graphical runtime has not been manually verified for 0.3.3.
+Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow builds and tests the Linux and macOS archives, but their graphical runtime has not been manually verified for 0.3.4.
 
-### Features in v0.3.3
+### Features in v0.3.4
 
 - Open a complete project folder with a lazy file tree and filesystem change watching.
 - Open, edit, and save UTF-8 files, with Unicode selection, Windows IME input, clipboard, undo/redo, and unsaved-change confirmation.
@@ -190,21 +190,21 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ## Русский
 
-AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.3** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
+AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.4** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
 
 Без Electron, встроенного браузера, CLI-агентов и прокси для преобразования протоколов. API-ключи хранятся в системном хранилище ОС.
 
-### Скачать v0.3.3
+### Скачать v0.3.4
 
-Скачайте файлы из [релиза v0.3.3](https://github.com/device-vv/aircode/releases/tag/v0.3.3):
+Выберите архив для своей системы на [странице релиза v0.3.4](https://github.com/device-vv/aircode/releases/tag/v0.3.4).
 
 - `aircode-windows-x86_64.zip` — распакуйте и запустите `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — распакуйте и запустите `./aircode` в Linux x86_64 с библиотеками fontconfig, FreeType, Wayland и X11, которые использует CI.
 - `aircode-macos-arm64.tar.gz` — распакуйте и запустите `./aircode` на macOS с Apple Silicon.
 
-Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Linux- и macOS-архивы собираются и тестируются в CI, но графический запуск этих сборок вручную для 0.3.3 не проверялся.
+Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Linux- и macOS-архивы собираются и тестируются в CI, но графический запуск этих сборок вручную для 0.3.4 не проверялся.
 
-### Возможности v0.3.3
+### Возможности v0.3.4
 
 - Открытие всей папки проекта, ленивое дерево файлов и отслеживание изменений на диске.
 - Открытие, редактирование и сохранение UTF-8 файлов, Unicode-выделение, Windows IME, буфер обмена, undo/redo и подтверждение при потере изменений.
