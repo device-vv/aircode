@@ -1,7 +1,9 @@
+use crate::checkpoint::{decode_checkpoint, encode_checkpoint, MAX_CHECKPOINT_BYTES};
 use crate::compaction::CompactionPlan;
 use crate::model::{check_limit, Summary};
 use crate::{
     CompactionResult, ContextBudget, HistoryError, HistoryLimits, HistoryRecord, ProjectId,
+    TaskCheckpoint,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -64,6 +66,12 @@ impl HistoryStore {
     pub fn record_path(&self, project: &ProjectId) -> PathBuf {
         self.projects_directory()
             .join(format!("{}.json", project.storage_key()))
+    }
+
+    /// The exact durable task-checkpoint sidecar path, next to the chat record.
+    pub fn checkpoint_path(&self, project: &ProjectId) -> PathBuf {
+        self.projects_directory()
+            .join(format!("{}.checkpoint.json", project.storage_key()))
     }
 
     /// Loads and validates a record. Malformed, inconsistent, oversized, and
@@ -238,11 +246,103 @@ impl HistoryStore {
         Ok(ClearOutcome::Cleared)
     }
 
+    /// Saves a redacted task checkpoint atomically. An existing corrupt or
+    /// incompatible sidecar is reported and never automatically overwritten.
+    pub fn save_checkpoint(
+        &self,
+        project: &ProjectId,
+        task: &TaskCheckpoint,
+    ) -> Result<(), HistoryError> {
+        let _guard = acquire_history_lock()?;
+        self.load_checkpoint_unlocked(project)?;
+        let bytes = encode_checkpoint(project, task)?;
+        atomic_write(&self.checkpoint_path(project), &bytes)?;
+        Ok(())
+    }
+
+    /// Loads and validates this project's task checkpoint, rejecting oversized,
+    /// wrong-project, corrupt, or unsupported-version sidecars.
+    pub fn load_checkpoint(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<TaskCheckpoint>, HistoryError> {
+        let _guard = acquire_history_lock()?;
+        self.load_checkpoint_unlocked(project)
+    }
+
+    /// Removes only this project's checkpoint sidecar. Missing checkpoints are
+    /// treated as already cleared; chat history is never touched.
+    pub fn clear_checkpoint(&self, project: &ProjectId) -> Result<(), HistoryError> {
+        let _guard = acquire_history_lock()?;
+        project.validate()?;
+        let path = self.checkpoint_path(project);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                sync_parent_directory(path.parent())?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(HistoryError::Io {
+                operation: "clear task checkpoint",
+                path,
+                source,
+            }),
+        }
+    }
+
     fn projects_directory(&self) -> PathBuf {
         self.application_data_root
             .join("project-chat-history")
             .join("v1")
             .join("projects")
+    }
+
+    fn load_checkpoint_unlocked(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<TaskCheckpoint>, HistoryError> {
+        project.validate()?;
+        let path = self.checkpoint_path(project);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(HistoryError::Io {
+                    operation: "open task checkpoint",
+                    path,
+                    source,
+                })
+            }
+        };
+        let metadata = file.metadata().map_err(|source| HistoryError::Io {
+            operation: "inspect task checkpoint",
+            path: path.clone(),
+            source,
+        })?;
+        let file_bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        check_limit(
+            "serialized task checkpoint",
+            file_bytes,
+            MAX_CHECKPOINT_BYTES,
+        )?;
+
+        let read_cap = (MAX_CHECKPOINT_BYTES as u64).saturating_add(1);
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(read_cap)
+            .read_to_end(&mut bytes)
+            .map_err(|source| HistoryError::Io {
+                operation: "read task checkpoint",
+                path: path.clone(),
+                source,
+            })?;
+        check_limit(
+            "serialized task checkpoint",
+            bytes.len(),
+            MAX_CHECKPOINT_BYTES,
+        )?;
+
+        decode_checkpoint(project, &bytes, &path).map(Some)
     }
 
     fn load_unlocked(&self, project: &ProjectId) -> Result<Option<HistoryRecord>, HistoryError> {
@@ -408,7 +508,7 @@ fn create_temporary_file(directory: &Path) -> Result<(PathBuf, File), HistoryErr
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let path = directory.join(format!(".{}.{}.{}.tmp", std::process::id(), nanos, counter));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match open_temporary_file(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(source) => {
@@ -428,6 +528,27 @@ fn create_temporary_file(directory: &Path) -> Result<(PathBuf, File), HistoryErr
             "could not allocate a unique temporary filename",
         ),
     })
+}
+
+#[cfg(unix)]
+fn open_temporary_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_temporary_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 #[cfg(not(windows))]

@@ -103,6 +103,18 @@ Official references: [Kimi Code overview](https://www.kimi.com/code/docs/en/) an
 
 The integration uses native HTTP/SSE with an `AIRcode/<version>` User-Agent. Provider and tool-call contract tests use local mock servers. Live access depends on your account and key; a real paid provider account was not used for release validation.
 
+### Small local models in the development build
+
+Open a project folder. In AI settings choose **OpenAI Compatible**, enter the server URL, model ID and key, then leave the context limit on **Auto**. AIRcode assumes 8,192 tokens for `gigachat4` and 8,000 for other loopback or private IP endpoints. Choose a window explicitly for other servers. **Off** disables this mode. Save separate profiles for models with different limits.
+
+The default 8K profile budgets approximately 4,800 input tokens including tool definitions and 1,800 output tokens. It allows up to 12 continuations per reply and 64 tool steps per run. Click a limit to cycle presets. The arrow shows the effective value when a selection exceeds the available budget. Input counts are estimates. Compaction runs locally, preserving visible chat. Additional requests may incur charges.
+
+If the model uses its entire reply for reasoning, **Auto** can shift part of the input budget to the next reply, up to 3,600 tokens in the 8K profile. A manual output cap remains in force.
+
+Expand **Task steps** to inspect progress. Stop pauses the task. Reopen the folder with the same model and endpoint and click **Resume task**. If the agent marked a question as blocked, type the answer and click **Send and resume**. A new task replaces the last checkpoint. The checkpoint covers one active assignment. The rest of the queue is not restored. Repeated actions, stalled generation and exhausted limits pause the run.
+
+Commands, moves and deletes require confirmation even with full access in this mode. Resumed writes also require approval. Command output is stored under the application history directory, up to 16 MiB per stream per command. The model can request pages from the current task's logs. Clear project history to remove the chat, draft, checkpoint and logs.
+
 ### Agent queues and chat export
 
 In AI settings, save the current provider configuration under a unique alias such as `@deepseek` or `@kimi`, then attach the profiles to the current project. Up to eight profiles are stored without API keys; keys remain in the OS credential store. The composer shows chips for attached aliases.
@@ -124,7 +136,7 @@ Queue tasks use saved provider snapshots and run one at a time in the same proje
 
 - API keys are saved in Windows Credential Manager or the equivalent OS backend.
 - Settings contain only provider, interface, panel, permission, and context preferences.
-- Keys are excluded from logs, errors, Git, and release archives.
+- Treat local chat and command logs as sensitive. They may include secrets printed by tools or pasted into messages. Checkpoint redaction covers common credential patterns and cannot detect every secret.
 - Data is sent when you send a message, when a large project history is summarized, or when you enable AI inline completion and type in the editor.
 - Document context can be disabled in Settings.
 
@@ -284,6 +296,18 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 Используется нативный HTTP/SSE и `AIRcode/<version>` User-Agent. Контрактные тесты работают с локальными mock-серверами. Доступ зависит от аккаунта и ключа; реальный платный аккаунт для проверки релиза не использовался.
 
+### Небольшие локальные модели в сборке из исходников
+
+Откройте папку проекта. В настройках ИИ выберите **OpenAI Compatible**, укажите адрес сервера, модель и ключ. Оставьте **Лимит контекста → Авто**. Для `gigachat4` AIRcode предполагает окно 8 192 токена, для остальных моделей на localhost и частных IP-адресах — 8 000. На других серверах размер окна можно задать вручную. «Выкл.» отключает этот режим. Для разных моделей сохраните отдельные профили.
+
+При окне 8K на запрос отводится примерно 4 800 токенов вместе с описаниями инструментов, на ответ — 1 800. По умолчанию доступно до 12 автоматических продолжений одного ответа и 64 действий за запуск. Нажатие на строку лимита переключает варианты. Если выбранные значения не помещаются в окно, после стрелки виден фактический лимит. Оценка входа приблизительная. AIRcode сжимает контекст локально и сохраняет видимый чат. Дополнительные обращения к платному API могут расходовать баланс.
+
+Если весь ответ ушёл на рассуждения, режим **Авто** может выделить следующему ответу до 3 600 токенов в профиле 8K за счёт сокращения входа. Указанный вручную лимит ответа остаётся в силе.
+
+Разверните **Этапы задачи**, чтобы посмотреть план и результаты. Остановка ставит работу на паузу. После перезапуска откройте ту же папку, выберите исходную модель и сервер, нажмите **Возобновить задачу**. Если агент отметил, что ждёт решения, введите ответ и нажмите **Ответить и продолжить**. Новая задача заменяет предыдущую контрольную точку. Сохраняется одно текущее поручение в проекте. Оставшаяся очередь агентов после перезапуска не восстанавливается. При повторах, отсутствии прогресса или исчерпании лимита агент остановится.
+
+В этом режиме команды, перемещение и удаление требуют подтверждения даже с полным доступом. После возобновления подтверждайте также запись файлов. Вывод команд хранится в каталоге истории приложения, до 16 МиБ отдельно для stdout и stderr каждой команды. Агент может запрашивать фрагменты журналов текущей задачи. Очистка истории проекта удаляет чат, черновик, контрольную точку и журналы.
+
 ### Очереди агентов и экспорт чата
 
 В настройках ИИ сохраните конфигурацию провайдера под уникальным псевдонимом, например `@deepseek` или `@kimi`, и подключите профили к текущему проекту. Хранится не более восьми профилей без API-ключей; ключи остаются в хранилище учётных данных ОС. Над полем ввода показываются псевдонимы подключённых агентов.
@@ -305,7 +329,7 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 - API-ключи сохраняются в Windows Credential Manager или эквивалентном backend ОС.
 - В настройках находятся только провайдер, интерфейс, панели, разрешения и контекст.
-- Ключи не попадают в логи, ошибки, Git и архивы релиза.
+- В локальном чате и журналах команд могут остаться секреты, вставленные в сообщение или выведенные программой. Фильтр контрольных точек распознаёт распространённые форматы ключей и паролей, но не гарантирует удаление всех секретов.
 - Данные отправляются провайдеру при отправке сообщения, при сжатии большой истории проекта или при вводе кода с включёнными подсказками ИИ.
 - Контекст документа можно отключить в настройках.
 

@@ -8,6 +8,10 @@ use std::{
     },
 };
 
+mod task_panel;
+mod task_session;
+
+use crate::task;
 use aircode_agent::{AgentAction, AgentExecutor, PermissionMode, tool_definitions};
 use aircode_ai::{
     AgentProfile, AiClient, ApiKey, AppSettings, ChatMessage, CredentialStore, MAX_AGENT_PROFILES,
@@ -24,6 +28,7 @@ use gpui::{
     KeyBinding, MouseButton, PathPromptOptions, Rgba, ScrollHandle, Window, actions, div, point,
     prelude::*, px,
 };
+use project_chat_history::TaskCheckpoint;
 use project_chat_history::{
     ChatMessage as PersistedChatMessage, CompactionPlan, CompactionResult, ContextBudget,
     HistoryError, HistoryRecord, HistoryStore, MessageRole as PersistedMessageRole, ProjectId,
@@ -52,6 +57,22 @@ const SUMMARY_RETAINED_MESSAGES: usize = 12;
 const SUMMARY_CONTEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AGENT_PREVIEW_BYTES: usize = 16_000;
 const MAX_AGENT_OUTPUT_PREVIEW_BYTES: usize = 8_000;
+const CONTEXT_WINDOW_PRESETS: [u32; 7] = [4_000, 8_000, 8_192, 16_000, 32_000, 64_000, 128_000];
+const CONTEXT_WINDOW_AUTO: u32 = 0;
+const CONTEXT_WINDOW_OFF: u32 = u32::MAX;
+const AGENT_INPUT_TOKEN_PRESETS: [usize; 8] =
+    [2_400, 3_072, 4_096, 4_800, 6_144, 8_192, 16_384, 32_768];
+const AGENT_OUTPUT_TOKEN_PRESETS: [usize; 8] = [256, 512, 900, 1_024, 1_800, 2_048, 4_096, 8_192];
+const AGENT_MAX_STEP_PRESETS: [usize; 8] = [8, 16, 32, 64, 128, 192, 256, 512];
+const AGENT_CONTINUATION_PRESETS: [usize; 8] = [2, 4, 6, 8, 12, 16, 24, 32];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentLimitField {
+    InputTokens,
+    OutputTokens,
+    MaxSteps,
+    Continuations,
+}
 const PROJECT_CONTEXT_INSTRUCTIONS: &str = "Project tool results are bounded excerpts and listings. Continue implementing and checking the user's requested work with tools instead of stopping at a plan or promise while actionable work remains. Run relevant available checks and report their actual results. Never claim a project task, test, build, or full-project scan succeeded without evidence. State blockers honestly instead of promising future work. State when inspection or context was truncated. Do not invent automatic success detection.";
 const RAIL_WIDTH: f32 = 52.0;
 const SPLITTER_WIDTH: f32 = 8.0;
@@ -126,10 +147,18 @@ fn bounded_agent_preview(content: &str, max_bytes: usize) -> (String, bool) {
     (content[..end].to_owned(), end < content.len())
 }
 
+fn local_read_page_bytes(window: usize) -> usize {
+    (window / 4).clamp(512, 30_000)
+}
+
+fn allows_background_summary(provider: &ProviderConfig) -> bool {
+    provider.effective_context_window().is_none()
+}
+
 fn tool_path(call: &ToolCall) -> Option<PathBuf> {
     let arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
     let key = match call.name.as_str() {
-        "write_file" | "read_file" | "delete_file" | "create_directory" => "path",
+        "write_file" | "edit_file" | "read_file" | "delete_file" | "create_directory" => "path",
         "move_file" => "to",
         "list_files" | "search_text" => "path",
         _ => return None,
@@ -747,6 +776,18 @@ pub struct Workspace {
     settings_store: Option<SettingsStore>,
     permission: PermissionMode,
     agent_turn: AgentTurn,
+    // Keep a single credential reference during a local task. Reopening the
+    // system keyring on the UI thread after each tool can stall the editor.
+    task_key: Option<Arc<ApiKey>>,
+    task: Option<TaskCheckpoint>,
+    task_start_steps: usize,
+    task_expanded: bool,
+    task_restored: bool,
+    task_nudged: bool,
+    task_repeat: Option<([u8; 32], u8)>,
+    task_resumed: bool,
+    task_active: bool,
+    context_usage: Option<(usize, usize)>,
     audit_expanded: bool,
     chat_scroll: ScrollHandle,
     current_config: ProviderConfig,
@@ -912,6 +953,16 @@ impl Workspace {
             overlay_was_open: false,
             permission: PermissionMode::from_code(&settings.permission_mode),
             agent_turn: AgentTurn::default(),
+            task: None,
+            task_start_steps: 0,
+            task_expanded: false,
+            task_key: None,
+            task_restored: false,
+            task_nudged: false,
+            task_repeat: None,
+            task_resumed: false,
+            task_active: false,
+            context_usage: None,
             audit_expanded: false,
             chat_scroll: ScrollHandle::new(),
             current_config: settings.provider.clone(),
@@ -1470,7 +1521,13 @@ impl Workspace {
     }
 
     fn maybe_summarize_history(&mut self, cx: &mut Context<Self>) {
-        if self.streaming || self.summarizing {
+        // Limited context windows are budgeted per request by the client and
+        // keep visible history, so a background summary would be redundant.
+        if self.streaming
+            || self.summarizing
+            || !allows_background_summary(&self.settings.provider)
+            || self.current_config.effective_context_window().is_some()
+        {
             return;
         }
         let content_bytes = self
@@ -1664,7 +1721,7 @@ impl Workspace {
                         },
                     );
                     self.project_terminals
-                        .insert(previous, self.terminal.clone());
+                        .insert(previous.clone(), self.terminal.clone());
                     let session = if let Some(session) = self.project_chats.remove(&next) {
                         session
                     } else {
@@ -1712,6 +1769,11 @@ impl Workspace {
                     self.modified_by_agent.clear();
                 }
                 self.project = Some(project);
+                if previous != next
+                    && let Err(error) = self.restore_checkpoint()
+                {
+                    history_error = Some(error);
+                }
                 self.terminal_visible = true;
                 self.terminal
                     .update(cx, |terminal, cx| terminal.start(next, cx));
@@ -1889,7 +1951,7 @@ impl Workspace {
                 .iter()
                 .any(|tab| tab.read(cx).document().is_modified())
         {
-            self.persist_history(cx);
+            self.stop_before_close(cx);
             return true;
         }
         self.close_confirmation_open = true;
@@ -1904,7 +1966,7 @@ impl Workspace {
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.persist_history(cx);
+        self.stop_before_close(cx);
         self.close_confirmation_open = false;
         self.close_confirmed = true;
         window.remove_window();
@@ -1964,7 +2026,10 @@ impl Workspace {
             .history
             .as_ref()
             .is_some_and(|record| !record.visible_messages().is_empty());
-        if self.chat.is_empty() && self.chat_input.read(cx).text().is_empty() && !has_saved_history
+        if self.chat.is_empty()
+            && self.chat_input.read(cx).text().is_empty()
+            && !has_saved_history
+            && self.task.is_none()
         {
             self.status = self.tr("new_session").into();
         } else {
@@ -2017,7 +2082,20 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            if let Err(error) = store
+                .clear_checkpoint(project)
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    aircode_agent::clear_command_logs(&Self::log_directory(store, project))
+                })
+            {
+                self.status = format!("{}: {error}", self.tr("history_delete_failed"));
+                self.history = Some(HistoryRecord::new(project.clone()));
+                cx.notify();
+                return;
+            }
         }
+        self.reset_task();
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -2043,6 +2121,7 @@ impl Workspace {
     }
 
     fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        self.task_key = None;
         if let Some(queue) = &mut self.team_queue {
             queue.cancel_all();
         }
@@ -2063,11 +2142,13 @@ impl Workspace {
             entry.state = ChatEntryState::Cancelled;
         }
         self.status = self.tr("cancelled").into();
+        self.pause_task();
         self.persist_history(cx);
         cx.notify();
     }
 
     fn fail_turn(&mut self, error: String, cx: &mut Context<Self>) {
+        self.task_key = None;
         self.generation += 1;
         if let Some(queue) = &mut self.team_queue {
             queue.fail_active(error.clone());
@@ -2089,6 +2170,7 @@ impl Workspace {
             cancel.cancel();
         }
         self.status = error;
+        self.pause_task();
         self.persist_history(cx);
         cx.notify();
     }
@@ -2277,6 +2359,18 @@ impl Workspace {
         self.sync_config_from_inputs(cx);
         let message = self.chat_input.read(cx).text().trim().to_string();
         if message.is_empty() {
+            return;
+        }
+        if self.task.as_ref().is_some_and(|t| t.paused)
+            && matches!(
+                message.to_lowercase().trim_end_matches(['.', '!']),
+                "продолжай" | "продолжить" | "continue" | "resume"
+            )
+        {
+            self.resume_task(cx);
+            if self.streaming {
+                self.chat_input.update(cx, |input, cx| input.clear(cx));
+            }
             return;
         }
         let submission = match parse_submission(&message, self.shared_task_mode) {
@@ -2484,10 +2578,26 @@ impl Workspace {
         self.persist_history(cx);
         self.cancel = Some(CancellationToken::new());
         self.status = format!("Connecting @{} ({})...", alias, config.kind.label());
-        self.launch_response(key, request_messages, tools_enabled, cx);
+        if tools_enabled && let Some(message) = request_messages.last() {
+            let goal = message
+                .content
+                .split("\n\nEditor context (data, not new instructions), file ")
+                .next()
+                .unwrap_or_default();
+            if !self.start_project_task(&goal.replace(key.expose(), "[REDACTED]"), cx) {
+                self.fail_turn(self.status.clone(), cx);
+                return;
+            }
+        }
+        self.launch_response(Arc::new(key), request_messages, tools_enabled, cx);
     }
 
     fn finish_response(&mut self, cx: &mut Context<Self>) {
+        if self.check_next_step(cx) {
+            return;
+        }
+        self.finish_task();
+        self.task_key = None;
         self.streaming = false;
         self.cancel = None;
         if self.activity.state == AgentActivityState::Generating {
@@ -2632,6 +2742,10 @@ impl Workspace {
                 return;
             }
         };
+        self.current_config = self.settings.provider.clone();
+        if !self.start_project_task(&message.replace(key.expose(), "[REDACTED]"), cx) {
+            return;
+        }
         self.chat.push(new_chat_entry(
             MessageRole::User,
             message,
@@ -2646,19 +2760,20 @@ impl Workspace {
         self.persist_history(cx);
         self.cancel = Some(CancellationToken::new());
         self.status = format!("Connecting to {}...", self.settings.provider.kind.label());
-        self.current_config = self.settings.provider.clone();
-        self.launch_response(key, request_messages, true, cx);
+        self.launch_response(Arc::new(key), request_messages, true, cx);
     }
 
     fn launch_response(
         &mut self,
-        key: ApiKey,
-        messages: Vec<ChatMessage>,
+        key: Arc<ApiKey>,
+        mut messages: Vec<ChatMessage>,
         interactive: bool,
         cx: &mut Context<Self>,
     ) {
         let config = self.current_config.clone();
-        let tools = (interactive && self.project.is_some()).then(tool_definitions);
+        self.task_key = self.has_active_task().then(|| key.clone());
+        let tools = (interactive && self.project.is_some())
+            .then(|| self.prepare_task_request(&mut messages));
         let client = self.client.clone();
         let cancel = self
             .cancel
@@ -2790,6 +2905,9 @@ impl Workspace {
                 let completed_call = self.active_tool.take();
                 if let Some(call) = &completed_call {
                     self.finish_agent_activity(call, &result, cx);
+                    if !self.record_action(call, &result, cx) {
+                        return;
+                    }
                     self.audit.push(format!(
                         "{} {}:\n{}",
                         self.tr("agent_output"),
@@ -2813,10 +2931,21 @@ impl Workspace {
                     self.status = format!("{tokens} tokens");
                 }
             }
+            StreamEvent::ContextUsage { input, window } => {
+                self.context_usage = Some((input, window));
+            }
+            StreamEvent::Compacting { window } => {
+                self.status = self
+                    .tr("compacting_context")
+                    .replace("{window}", &window.to_string());
+            }
             StreamEvent::Resuming {
                 attempt,
                 max_attempts,
             } => {
+                if self.has_active_task() {
+                    self.persist_history(cx);
+                }
                 if self.activity.state == AgentActivityState::Generating {
                     self.activity = AgentActivity::default();
                 }
@@ -2919,13 +3048,14 @@ impl Workspace {
     }
 
     fn finish_agent_activity(&mut self, call: &ToolCall, result: &str, cx: &mut Context<Self>) {
-        let failed = result.trim_start().starts_with("Tool error:");
+        let failed = result.trim_start().starts_with("Tool error:")
+            || (call.name == "run_command" && result.starts_with("Command failed ("));
         if failed {
             self.activity.state = AgentActivityState::Failed;
             self.activity.output = Some(audit_detail(result));
             return;
         }
-        if call.name == "write_file" {
+        if matches!(call.name.as_str(), "write_file" | "edit_file") {
             self.refresh_after_agent_write(call, result, cx);
         } else {
             self.activity.state = AgentActivityState::Finished;
@@ -2999,11 +3129,16 @@ impl Workspace {
     fn continue_agent(&mut self, cx: &mut Context<Self>) {
         match self.agent_turn.next_tool() {
             NextTool::Execute(call) => {
+                if self.check_task_limits(&call, cx) {
+                    return;
+                }
                 let action = AgentAction {
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
                 };
-                if self.permission.requires_approval(&action) {
+                if (action.name != "report_progress" && self.permission.requires_approval(&action))
+                    || self.task_needs_approval(&action)
+                {
                     self.prepare_agent_activity(&call, AgentActivityState::Proposed);
                     let diff = self.tool_diff(&call);
                     self.pending_tool = Some((call, diff));
@@ -3021,15 +3156,20 @@ impl Workspace {
     }
 
     fn tool_diff(&self, call: &ToolCall) -> Option<String> {
-        if call.name != "write_file" {
+        if !matches!(call.name.as_str(), "write_file" | "edit_file") {
             return None;
         }
         let root = self.project.as_ref()?.root();
         let executor = AgentExecutor::new(root).ok()?;
-        let arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
-        let path = arguments.get("path")?.as_str()?;
-        let content = arguments.get("content")?.as_str()?;
-        executor.diff(path, content).ok().map(|diff| {
+        let raw = if call.name == "edit_file" {
+            executor.edit_diff(&call.arguments)
+        } else {
+            let arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+            let path = arguments.get("path")?.as_str()?;
+            let content = arguments.get("content")?.as_str()?;
+            executor.diff(path, content)
+        };
+        raw.ok().map(|diff| {
             let mut end = diff.len().min(MAX_AGENT_PREVIEW_BYTES);
             while !diff.is_char_boundary(end) {
                 end -= 1;
@@ -3052,11 +3192,22 @@ impl Workspace {
             self.complete_local_tool_error(&call, error, cx);
             return;
         };
-        let Ok(executor) = AgentExecutor::new(root) else {
+        let Ok(mut executor) = AgentExecutor::new(root) else {
             let error = self.tr("sandbox_error").to_string();
             self.complete_local_tool_error(&call, error, cx);
             return;
         };
+        if let Some(window) = self.current_config.effective_context_window() {
+            executor = executor.with_read_page_bytes(local_read_page_bytes(window));
+        }
+        if self.has_active_task() {
+            if !self.claim_action(&call, cx) {
+                return;
+            }
+            if let Some((directory, id)) = self.command_log() {
+                executor = executor.with_command_log(directory, id);
+            }
+        }
         let action = AgentAction {
             name: call.name.clone(),
             arguments: call.arguments.clone(),
@@ -3082,6 +3233,13 @@ impl Workspace {
             .clone();
         let (sender, receiver) = mpsc::unbounded_channel();
         let call_id = call.id.clone();
+        if call.name == "report_progress" && self.has_active_task() {
+            let result = task::report(self.task.as_mut().expect("active task"), &call.arguments)
+                .unwrap_or_else(|e| format!("Tool error: {e}"));
+            let _ = sender.send(StreamEvent::ToolResult { call_id, result });
+            self.receive_worker_events(receiver, cx);
+            return;
+        }
         self.runtime.spawn(async move {
             let result = executor.execute_with_cancel(&action, &cancel).await;
             let text = match result {
@@ -3128,14 +3286,15 @@ impl Workspace {
             self.cancel_turn(cx);
             return;
         }
-        let key = match CredentialStore::load(&self.current_config.credential_id()) {
-            Ok(Some(key)) => key,
-            _ => {
-                self.fail_turn("API key is not available".into(), cx);
-                return;
-            }
+        let key = if let Some(key) = &self.task_key {
+            key.clone()
+        } else if let Ok(Some(key)) = CredentialStore::load(&self.current_config.credential_id()) {
+            Arc::new(key)
+        } else {
+            self.fail_turn("API key is not available".into(), cx);
+            return;
         };
-        let messages = match self.agent_turn.request_messages() {
+        let messages = match self.agent_turn.followup(self.has_active_task()) {
             Ok(messages) => messages,
             Err(error) => {
                 self.fail_turn(error, cx);
@@ -3165,6 +3324,11 @@ impl Workspace {
             self.activity.state = AgentActivityState::Failed;
             self.activity.output = Some(self.tr("agent_denied").into());
             self.audit.push(format!("{}: {result}", call.name));
+            if self.has_active_task() {
+                self.cancel_turn(cx);
+                self.status = self.tr("agent_denied").into();
+                return;
+            }
             if let Err(error) = self.agent_turn.complete_tool(&call.id, result) {
                 self.fail_turn(error, cx);
                 return;
@@ -3232,6 +3396,63 @@ impl Workspace {
         self.persist_settings();
     }
 
+    fn select_context_window(&mut self, tokens: u32, cx: &mut Context<Self>) {
+        if self.settings.provider.kind != ProviderKind::OpenAiCompatible
+            || self.settings.provider.context_window_tokens == tokens
+        {
+            return;
+        }
+        // Leave typed, not-yet-saved Base URL / Model inputs untouched.
+        self.settings.provider.context_window_tokens = tokens;
+        self.provider_changed(cx);
+        self.persist_settings();
+    }
+
+    fn cycle_agent_limit(&mut self, field: AgentLimitField, cx: &mut Context<Self>) {
+        if self.settings.provider.kind != ProviderKind::OpenAiCompatible {
+            return;
+        }
+        let (current, presets): (usize, &[usize]) = match field {
+            AgentLimitField::InputTokens => (
+                self.settings.provider.limits.input_tokens,
+                AGENT_INPUT_TOKEN_PRESETS.as_slice(),
+            ),
+            AgentLimitField::OutputTokens => (
+                self.settings.provider.limits.output_tokens,
+                AGENT_OUTPUT_TOKEN_PRESETS.as_slice(),
+            ),
+            AgentLimitField::MaxSteps => (
+                self.settings.provider.limits.max_steps,
+                AGENT_MAX_STEP_PRESETS.as_slice(),
+            ),
+            AgentLimitField::Continuations => (
+                self.settings.provider.limits.continuations,
+                AGENT_CONTINUATION_PRESETS.as_slice(),
+            ),
+        };
+        let next = if current == 0 {
+            presets.first().copied().unwrap_or(0)
+        } else {
+            presets
+                .iter()
+                .position(|preset| *preset == current)
+                .map(|index| presets.get(index + 1).copied().unwrap_or(0))
+                .unwrap_or(0)
+        };
+        if next == current {
+            return;
+        }
+        match field {
+            AgentLimitField::InputTokens => self.settings.provider.limits.input_tokens = next,
+            AgentLimitField::OutputTokens => self.settings.provider.limits.output_tokens = next,
+            AgentLimitField::MaxSteps => self.settings.provider.limits.max_steps = next,
+            AgentLimitField::Continuations => self.settings.provider.limits.continuations = next,
+        }
+        // Leave typed, not-yet-saved Base URL / Model inputs untouched.
+        self.provider_changed(cx);
+        self.persist_settings();
+    }
+
     fn provider_changed(&mut self, cx: &mut Context<Self>) {
         self.invalidate_summary();
         if self.streaming
@@ -3270,6 +3491,7 @@ impl Workspace {
             .and_then(|key| CredentialStore::save(&self.settings.provider.credential_id(), &key))
         {
             Ok(()) => {
+                self.task_key = None;
                 self.key_saved = true;
                 self.status = "API key saved in the system credential store".into();
                 self.api_key_input.update(cx, |input, cx| input.clear(cx));
@@ -3282,6 +3504,11 @@ impl Workspace {
     fn delete_api_key(&mut self, cx: &mut Context<Self>) {
         match CredentialStore::delete(&self.settings.provider.credential_id()) {
             Ok(()) => {
+                if self.has_active_task()
+                    && self.settings.provider.credential_id() == self.current_config.credential_id()
+                {
+                    self.cancel_turn(cx);
+                }
                 self.key_saved = false;
                 self.status = "API key deleted".into();
             }
@@ -4321,6 +4548,9 @@ impl Workspace {
                     })
                     .when(!self.audit.is_empty(), |this| {
                         this.child(self.audit_panel(theme, cx))
+                    })
+                    .when(self.task.is_some(), |this| {
+                        this.child(self.task_panel(theme, cx))
                     }),
             )
             .child(
@@ -4762,8 +4992,148 @@ impl Workspace {
                             .child(input_container(theme).child(self.model_input.clone()))
                     })
                     .when(provider.kind == ProviderKind::OpenAiCompatible, |this| {
+                        let selected = provider.context_window_tokens;
+                        let effective_limits = provider.agent_limits();
+                        let auto_label = self.tr("context_limit_auto");
+                        let limit_value = |configured: usize, effective: usize| {
+                            if configured == 0 {
+                                format!("{auto_label} ({effective})")
+                            } else if configured != effective {
+                                format!("{configured} → {effective}")
+                            } else {
+                                configured.to_string()
+                            }
+                        };
+                        let input_value = limit_value(
+                            provider.limits.input_tokens,
+                            effective_limits.input_tokens,
+                        );
+                        let output_value = limit_value(
+                            provider.limits.output_tokens,
+                            effective_limits.output_tokens,
+                        );
+                        let steps_value =
+                            limit_value(provider.limits.max_steps, effective_limits.max_steps);
+                        let continuations_value = limit_value(
+                            provider.limits.continuations,
+                            effective_limits.continuations,
+                        );
                         this.child(field_label(self.tr("base_url"), theme))
                             .child(input_container(theme).child(self.base_url_input.clone()))
+                            .child(field_label(self.tr("context_limit"), theme))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        action_button(
+                                            self.tr("context_limit_auto"),
+                                            "context-limit-auto",
+                                            selected == CONTEXT_WINDOW_AUTO,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.select_context_window(CONTEXT_WINDOW_AUTO, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .children(CONTEXT_WINDOW_PRESETS.into_iter().map(|tokens| {
+                                        action_button(
+                                            tokens.to_string(),
+                                            format!("context-limit-{tokens}"),
+                                            selected == tokens,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_context_window(tokens, cx)
+                                            }),
+                                        )
+                                    }))
+                                    .child(
+                                        action_button(
+                                            self.tr("off"),
+                                            "context-limit-off",
+                                            selected == CONTEXT_WINDOW_OFF,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.select_context_window(CONTEXT_WINDOW_OFF, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .text_color(theme.faint)
+                                    .child(self.tr("context_limit_help")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        setting_row(
+                                            self.tr("agent_input_budget"),
+                                            input_value,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cycle_agent_limit(
+                                                    AgentLimitField::InputTokens,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        setting_row(
+                                            self.tr("agent_output_budget"),
+                                            output_value,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cycle_agent_limit(
+                                                    AgentLimitField::OutputTokens,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        setting_row(self.tr("agent_max_steps"), steps_value, theme)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_agent_limit(
+                                                    AgentLimitField::MaxSteps,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        setting_row(
+                                            self.tr("agent_continuations"),
+                                            continuations_value,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cycle_agent_limit(
+                                                    AgentLimitField::Continuations,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                            )
                     })
                     .when(provider.supports_effort(), |this| {
                         this.child(
@@ -4819,7 +5189,6 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.permission = this.permission.next();
                                 this.settings.permission_mode = this.permission.code().into();
-                                this.pending_tool = None;
                                 this.persist_settings();
                                 cx.notify();
                             })),
@@ -4871,6 +5240,18 @@ impl Workspace {
                 )
             })
             .unwrap_or_default();
+        let path = self.pending_tool.as_ref().and_then(|(call, _)| {
+            let path = tool_path(call)?;
+            let path = self.absolute_tool_path(&path).unwrap_or(path);
+            Some(
+                self.project
+                    .as_ref()
+                    .and_then(|project| path.strip_prefix(project.root()).ok())
+                    .unwrap_or(path.as_path())
+                    .display()
+                    .to_string(),
+            )
+        });
         let proposed = self.activity.preview.clone();
         let proposed_truncated = self.activity.preview_truncated;
         div()
@@ -4934,6 +5315,15 @@ impl Workspace {
                             .text_color(theme.accent)
                             .child(name),
                     )
+                    .when_some(path, |this, path| {
+                        this.child(
+                            div()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(format!("{}: {path}", self.tr("agent_path"))),
+                        )
+                    })
                     .child(
                         div()
                             .whitespace_normal()
@@ -4982,14 +5372,27 @@ impl Workspace {
                     .when_some(diff, |this, diff| {
                         this.child(
                             div()
-                                .p_3()
-                                .rounded_md()
-                                .bg(theme.window)
-                                .font_family("monospace")
-                                .whitespace_normal()
-                                .text_xs()
-                                .line_height(px(18.0))
-                                .child(diff),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.blue)
+                                        .child(self.tr("proposed_diff")),
+                                )
+                                .child(
+                                    div()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme.window)
+                                        .font_family("monospace")
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .child(diff),
+                                ),
                         )
                     }),
             )
@@ -7212,6 +7615,275 @@ mod tests {
     }
 
     #[gpui::test]
+    fn context_limit_selection_preserves_unsaved_url_and_model(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.settings.provider.kind = ProviderKind::OpenAiCompatible;
+                workspace.base_url_input.update(cx, |input, cx| {
+                    input.set_text("http://localhost:11434/v1", cx)
+                });
+                workspace
+                    .model_input
+                    .update(cx, |input, cx| input.set_text("local-model", cx));
+                workspace.select_context_window(16_000, cx);
+                assert_eq!(workspace.settings.provider.context_window_tokens, 16_000);
+                assert_eq!(
+                    workspace.base_url_input.read(cx).text(),
+                    "http://localhost:11434/v1"
+                );
+                assert_eq!(workspace.model_input.read(cx).text(), "local-model");
+                workspace.select_context_window(CONTEXT_WINDOW_OFF, cx);
+                assert_eq!(workspace.settings.provider.context_window_tokens, u32::MAX);
+                assert_eq!(workspace.settings.provider.effective_context_window(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn agent_limit_rows_cycle_auto_and_presets_without_touching_typed_inputs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert!(CONTEXT_WINDOW_PRESETS.contains(&8_192));
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.settings.provider.kind = ProviderKind::OpenAiCompatible;
+                workspace.settings.provider.model = "gigachat4".into();
+                workspace.settings.provider.limits.input_tokens = 0;
+                workspace.settings.provider.limits.output_tokens = 0;
+                workspace.settings.provider.limits.max_steps = 0;
+                workspace.settings.provider.limits.continuations = 0;
+                workspace.base_url_input.update(cx, |input, cx| {
+                    input.set_text("http://localhost:11434/v1", cx)
+                });
+                workspace
+                    .model_input
+                    .update(cx, |input, cx| input.set_text("local-model", cx));
+
+                let defaults = workspace.settings.provider.agent_limits();
+                assert_eq!(
+                    (
+                        defaults.input_tokens,
+                        defaults.output_tokens,
+                        defaults.max_steps,
+                        defaults.continuations,
+                    ),
+                    (4_800, 1_800, 64, 12)
+                );
+
+                workspace.cycle_agent_limit(AgentLimitField::InputTokens, cx);
+                assert_eq!(
+                    workspace.settings.provider.limits.input_tokens,
+                    AGENT_INPUT_TOKEN_PRESETS[0]
+                );
+                for _ in 0..AGENT_INPUT_TOKEN_PRESETS.len() {
+                    workspace.cycle_agent_limit(AgentLimitField::InputTokens, cx);
+                }
+                assert_eq!(workspace.settings.provider.limits.input_tokens, 0);
+
+                workspace.cycle_agent_limit(AgentLimitField::OutputTokens, cx);
+                assert_eq!(
+                    workspace.settings.provider.limits.output_tokens,
+                    AGENT_OUTPUT_TOKEN_PRESETS[0]
+                );
+                workspace.cycle_agent_limit(AgentLimitField::MaxSteps, cx);
+                assert_eq!(
+                    workspace.settings.provider.limits.max_steps,
+                    AGENT_MAX_STEP_PRESETS[0]
+                );
+                workspace.cycle_agent_limit(AgentLimitField::Continuations, cx);
+                assert_eq!(
+                    workspace.settings.provider.limits.continuations,
+                    AGENT_CONTINUATION_PRESETS[0]
+                );
+
+                assert_eq!(
+                    workspace.base_url_input.read(cx).text(),
+                    "http://localhost:11434/v1"
+                );
+                assert_eq!(workspace.model_input.read(cx).text(), "local-model");
+
+                let profile =
+                    AgentProfile::new("local", workspace.settings.provider.clone()).unwrap();
+                assert_eq!(profile.provider.limits, workspace.settings.provider.limits);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn compacting_event_sets_localized_status(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.generation = 3;
+                workspace.language = Language::Russian;
+                workspace.handle_stream_event(3, StreamEvent::Compacting { window: 8_000 }, cx);
+                assert_eq!(
+                    workspace.status,
+                    tr(Language::Russian, "compacting_context").replace("{window}", "8000")
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn local_read_page_bytes_scales_with_context_window() {
+        assert_eq!(local_read_page_bytes(8_000), 2_000);
+        assert_eq!(local_read_page_bytes(4_000), 1_000);
+        assert_eq!(local_read_page_bytes(64_000), 16_000);
+        assert_eq!(local_read_page_bytes(128_000), 30_000);
+        assert_eq!(local_read_page_bytes(1_000), 512);
+    }
+
+    #[test]
+    fn limited_context_window_skips_background_summary() {
+        let local = ProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://localhost:11434/v1".into(),
+            ..ProviderConfig::default()
+        };
+        assert!(!allows_background_summary(&local));
+        let mut explicit = local.clone();
+        explicit.base_url = "https://api.example.com/v1".into();
+        explicit.context_window_tokens = 16_000;
+        assert!(!allows_background_summary(&explicit));
+        explicit.context_window_tokens = 0;
+        assert!(allows_background_summary(&explicit));
+        assert!(allows_background_summary(&ProviderConfig::default()));
+    }
+
+    #[gpui::test]
+    fn edit_file_approval_shows_path_and_diff_without_full_file_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "aircode-edit-file-approval-{}-{}",
+            std::process::id(),
+            NEXT_CHAT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = root.join("src/sample.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "fn keep() {}\nfn old() {}\n").unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.open_project_path(root.clone(), cx);
+                workspace.generation = 5;
+                workspace.streaming = true;
+                workspace.permission = PermissionMode::AskImportant;
+                workspace
+                    .chat
+                    .push(entry(MessageRole::Assistant, "", ChatEntryState::Active));
+                workspace
+                    .agent_turn
+                    .begin(vec![ChatMessage::user("edit the file")]);
+                workspace.agent_turn.begin_response();
+                let call = ToolCall {
+                    id: "edit-1".into(),
+                    name: "edit_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "src/sample.rs",
+                        "old_text": "fn old() {}",
+                        "new_text": "fn new() {}"
+                    })
+                    .to_string(),
+                };
+                workspace.handle_stream_event(5, StreamEvent::ToolCalls(vec![call]), cx);
+                workspace.handle_stream_event(5, StreamEvent::Done, cx);
+
+                let (pending, diff) = workspace.pending_tool.as_ref().unwrap();
+                assert_eq!(pending.name, "edit_file");
+                assert_eq!(
+                    workspace.activity.path.as_deref(),
+                    Some(canonical.as_path())
+                );
+                assert!(workspace.activity.preview.is_none());
+                let diff = diff.as_deref().expect("edit diff should be shown");
+                assert!(diff.contains("fn old") && diff.contains("fn new"));
+                workspace.cancel_turn(cx);
+            });
+        });
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[gpui::test]
+    fn edit_file_refreshes_clean_tab_and_preserves_dirty_tab(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "aircode-edit-file-refresh-{}-{}",
+            std::process::id(),
+            NEXT_CHAT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let clean = root.join("clean.rs");
+        let dirty = root.join("dirty.rs");
+        std::fs::write(&clean, "old clean").unwrap();
+        std::fs::write(&dirty, "old dirty").unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| Workspace::new_for_testing(cx));
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.open_project_path(root.clone(), cx);
+                workspace.open_document_path(clean.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+        let clean_tab = cx.update(|_, app| view.read(app).document.clone());
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.open_document_path(dirty.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |workspace, cx| {
+                workspace.document.update(cx, |view, _| {
+                    view.document_mut().replace_range(0..0, "dirty ").unwrap();
+                });
+                let edit_call = |path: &str| ToolCall {
+                    id: format!("edit-{path}"),
+                    name: "edit_file".into(),
+                    arguments: serde_json::json!({
+                        "path": path,
+                        "old_text": "old",
+                        "new_text": "new"
+                    })
+                    .to_string(),
+                };
+                std::fs::write(&clean, "new clean").unwrap();
+                let call = edit_call("clean.rs");
+                workspace.prepare_agent_activity(&call, AgentActivityState::Running);
+                workspace.finish_agent_activity(&call, "Edited clean.rs", cx);
+                assert_eq!(clean_tab.read(cx).document().text(), "new clean");
+                assert!(!clean_tab.read(cx).document().is_modified());
+                assert!(
+                    workspace
+                        .modified_by_agent
+                        .contains(&clean.canonicalize().unwrap())
+                );
+                assert_eq!(workspace.activity.state, AgentActivityState::Finished);
+
+                std::fs::write(&dirty, "new dirty").unwrap();
+                let call = edit_call("dirty.rs");
+                workspace.prepare_agent_activity(&call, AgentActivityState::Running);
+                workspace.finish_agent_activity(&call, "Edited dirty.rs", cx);
+                assert_eq!(
+                    workspace.document.read(cx).document().text(),
+                    "dirty old dirty"
+                );
+                assert!(workspace.document.read(cx).document().is_modified());
+                assert_eq!(workspace.activity.state, AgentActivityState::Conflict);
+                assert!(
+                    workspace
+                        .modified_by_agent
+                        .contains(&dirty.canonicalize().unwrap())
+                );
+            });
+        });
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[gpui::test]
     fn switching_projects_keeps_chats_drafts_and_terminal_sessions_separate(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -7772,7 +8444,17 @@ mod tests {
 
         for language in [Language::English, Language::Russian] {
             cx.update(|_, app| {
-                view.update(app, |view, cx| view.set_language(language, cx));
+                view.update(app, |view, cx| {
+                    view.set_language(language, cx);
+                    let mut task = task::start("Check the project");
+                    task.paused = true;
+                    task.steps = 48;
+                    view.task = Some(task);
+                    view.task_restored = true;
+                    view.settings.provider = ProviderConfig::new(ProviderKind::OpenAiCompatible);
+                    view.settings.provider.model = "gigachat4".into();
+                    view.context_usage = Some((4800, 8192));
+                });
                 let workspace = view.read(app);
                 assert_eq!(
                     workspace.chat_input.read(app).placeholder(),
@@ -7813,10 +8495,14 @@ mod tests {
                 &[
                     ("sidebar-open-folder", tr(language, "open_folder").into()),
                     ("send-button", tr(language, "send").into()),
+                    ("resume-agent-task", tr(language, "task_resume").into()),
                 ],
             );
-            for (selector, panel) in [("sidebar-open-folder", project), ("send-button", assistant)]
-            {
+            for (selector, panel) in [
+                ("sidebar-open-folder", project),
+                ("send-button", assistant),
+                ("resume-agent-task", assistant),
+            ] {
                 let button = cx.debug_bounds(selector).unwrap();
                 assert!(button.left() >= panel.left() && button.right() <= panel.right());
             }
@@ -7846,6 +8532,7 @@ mod tests {
                 let buttons: Vec<(&'static str, String)> = match overlay {
                     "settings" => vec![
                         ("close-settings", tr(language, "close").into()),
+                        ("context-limit-8192", "8192".into()),
                         ("save-key", tr(language, "save_key").into()),
                         ("delete-key", tr(language, "delete_key").into()),
                     ],

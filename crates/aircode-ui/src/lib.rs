@@ -1,6 +1,7 @@
 mod agent_turn;
 mod document;
 mod markdown;
+mod task;
 mod team;
 mod terminal_view;
 mod text_input;

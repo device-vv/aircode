@@ -11,14 +11,18 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 use tokio::{
     io::AsyncReadExt,
-    process::{Child, Command},
+    process::{Child, ChildStderr, ChildStdout, Command},
 };
+
+mod output;
+pub use output::{clear_command_logs, command_output_tool};
 
 const DISCOVERY_LIMIT: usize = 500;
 const SEARCH_MATCH_LIMIT: usize = 100;
 const SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 // Leave space for the next offset inside the UI's 32,000-byte tool limit.
 const READ_PAGE_BYTES: usize = 30_000;
+const MIN_READ_PAGE_BYTES: usize = 256;
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 200_000;
@@ -80,7 +84,7 @@ impl AgentAction {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "list_files" | "read_file" | "search_text"
+            "list_files" | "read_file" | "search_text" | "read_command_output"
         )
     }
 }
@@ -88,6 +92,8 @@ impl AgentAction {
 pub struct AgentExecutor {
     root: PathBuf,
     root_alias: PathBuf,
+    read_page_bytes: usize,
+    command_log: Option<output::CommandLogConfig>,
 }
 
 impl AgentExecutor {
@@ -103,11 +109,26 @@ impl AgentExecutor {
             .as_ref()
             .canonicalize()
             .map_err(|error| error.to_string())?;
-        Ok(Self { root, root_alias })
+        Ok(Self {
+            root,
+            root_alias,
+            read_page_bytes: READ_PAGE_BYTES,
+            command_log: None,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn with_read_page_bytes(mut self, bytes: usize) -> Self {
+        self.read_page_bytes = bytes.clamp(MIN_READ_PAGE_BYTES, READ_PAGE_BYTES);
+        self
+    }
+
+    pub fn with_command_log(mut self, directory: PathBuf, id: String) -> Self {
+        self.command_log = Some(output::CommandLogConfig { directory, id });
+        self
     }
 
     pub async fn execute(&self, action: &AgentAction) -> Result<String, String> {
@@ -138,7 +159,7 @@ impl AgentExecutor {
                         .as_u64()
                         .ok_or("offset_bytes must be a non-negative integer")?,
                 };
-                read_page(&path, offset).map_err(|error| error.to_string())
+                read_page(&path, offset, self.read_page_bytes).map_err(|error| error.to_string())
             }
             "search_text" => {
                 let query = action_string(&action.arguments, "query")?;
@@ -162,6 +183,18 @@ impl AgentExecutor {
                     "Wrote {} bytes to {}",
                     content.len(),
                     self.relative(&path)
+                ))
+            }
+            "edit_file" => {
+                let edit = self.prepare_edit(&action.arguments)?;
+                if cancel.is_cancelled() {
+                    return Err(CANCELLED_ACTION.into());
+                }
+                self.atomic_write(&edit.path, edit.new_content.as_bytes(), cancel)?;
+                Ok(format!(
+                    "Edited {} ({} bytes)",
+                    self.relative(&edit.path),
+                    edit.new_content.len()
                 ))
             }
             "create_directory" => {
@@ -197,8 +230,34 @@ impl AgentExecutor {
                 Ok(format!("Deleted {}", self.relative(&path)))
             }
             "run_command" => self.run_command(&action.arguments, cancel).await,
+            "read_command_output" => self.read_command_output(&action.arguments),
             _ => Err(format!("Unknown tool: {}", action.name)),
         }
+    }
+
+    fn read_command_output(&self, arguments: &str) -> Result<String, String> {
+        let Some(config) = self.command_log.as_ref() else {
+            return Err("Command output logging is not enabled".into());
+        };
+        let arguments: Value =
+            serde_json::from_str(arguments).map_err(|error| error.to_string())?;
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("Missing string argument: id")?;
+        let stream = arguments
+            .get("stream")
+            .and_then(Value::as_str)
+            .ok_or("Missing string argument: stream")?;
+        let offset = match arguments.get("offset_bytes") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .ok_or("offset_bytes must be a non-negative integer")?,
+        };
+        let path = output::resolve_log_file(config, id, stream)?;
+        read_page_for(&path, offset, self.read_page_bytes, "read_command_output")
+            .map_err(|error| error.to_string())
     }
 
     pub fn diff(&self, path: &str, new_content: &str) -> Result<String, String> {
@@ -210,6 +269,66 @@ impl AgentExecutor {
                 .to_string(),
             50_000,
         ))
+    }
+
+    pub fn edit_diff(&self, arguments: &str) -> Result<String, String> {
+        let edit = self.prepare_edit(arguments)?;
+        Ok(truncate(
+            &TextDiff::from_lines(&edit.old_content, &edit.new_content)
+                .unified_diff()
+                .to_string(),
+            50_000,
+        ))
+    }
+
+    fn prepare_edit(&self, arguments: &str) -> Result<EditPlan, String> {
+        let path_argument = action_path(arguments, "path", "")?;
+        let old_text = action_string(arguments, "old_text")?;
+        let new_text = action_string(arguments, "new_text")?;
+        if old_text.is_empty() {
+            return Err("edit_file old_text cannot be empty".into());
+        }
+        if old_text.len() > MAX_WRITE_BYTES {
+            return Err("edit_file old_text exceeds 1 MB".into());
+        }
+        if new_text.len() > MAX_WRITE_BYTES {
+            return Err("edit_file new_text exceeds 1 MB".into());
+        }
+        let path = self.resolve(&path_argument, true)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err("edit_file target must be an existing file".into());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err("Access through symbolic links is not allowed".into());
+        }
+        if !metadata.file_type().is_file() {
+            return Err("edit_file target must be a regular file".into());
+        }
+        if metadata.len() > MAX_WRITE_BYTES as u64 {
+            return Err("edit_file input file exceeds 1 MB".into());
+        }
+        let old_content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        if old_content.len() > MAX_WRITE_BYTES {
+            return Err("edit_file input file exceeds 1 MB".into());
+        }
+        let (start, end) = unique_match_range(&old_content, &old_text)?;
+        let new_len = old_content.len() - old_text.len() + new_text.len();
+        if new_len > MAX_WRITE_BYTES {
+            return Err("edit_file result exceeds 1 MB".into());
+        }
+        let mut new_content = String::with_capacity(new_len);
+        new_content.push_str(&old_content[..start]);
+        new_content.push_str(&new_text);
+        new_content.push_str(&old_content[end..]);
+        Ok(EditPlan {
+            path,
+            old_content,
+            new_content,
+        })
     }
 
     // Path validation for file tools, not an OS sandbox. Commands still run
@@ -258,6 +377,24 @@ impl AgentExecutor {
     }
 
     fn resolve_for_create(&self, candidate: &Path) -> Result<PathBuf, String> {
+        let relative = candidate
+            .strip_prefix(&self.root)
+            .map_err(|_| "Path is outside the project sandbox")?;
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err("Access through symbolic links is not allowed".into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         let mut existing = candidate.to_path_buf();
         let mut missing = Vec::new();
         loop {
@@ -329,7 +466,22 @@ impl AgentExecutor {
         }
         let parent = path.parent().ok_or("Invalid target path")?;
         let (mut file, temporary) = create_temporary_file(parent)?;
-        let write_result = file.write_all(content).and_then(|_| file.flush());
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(content)?;
+            file.flush()?;
+            // Replacing a script should not lose its executable bit, or
+            // make a private project file readable by other users.
+            #[cfg(unix)]
+            if let Ok(metadata) = path.symlink_metadata()
+                && metadata.is_file()
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(
+                    metadata.permissions().mode() & 0o777,
+                ))?;
+            }
+            Ok(())
+        })();
         drop(file);
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temporary);
@@ -526,6 +678,9 @@ impl AgentExecutor {
             .stderr
             .take()
             .ok_or("Could not capture command stderr")?;
+        if let Some(config) = &self.command_log {
+            return run_logged_command(child, stdout, stderr, timeout, cancel, config).await;
+        }
         let mut stdout_task = tokio::spawn(drain_output(stdout));
         let mut stderr_task = tokio::spawn(drain_output(stderr));
 
@@ -561,6 +716,119 @@ impl AgentExecutor {
             )),
         }
     }
+}
+
+async fn run_logged_command(
+    mut child: Child,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    config: &output::CommandLogConfig,
+) -> Result<String, String> {
+    let (stdout_sink, stdout_open_error) = match output::open_log_sink(config, "stdout") {
+        Ok(sink) => (Some(sink), None),
+        Err(error) => (None, Some(error)),
+    };
+    let (stderr_sink, stderr_open_error) = match output::open_log_sink(config, "stderr") {
+        Ok(sink) => (Some(sink), None),
+        Err(error) => (None, Some(error)),
+    };
+    let mut stdout_task = tokio::spawn(drain_logged_output(stdout, stdout_sink));
+    let mut stderr_task = tokio::spawn(drain_logged_output(stderr, stderr_sink));
+
+    let outcome = tokio::select! {
+        () = cancel.cancelled() => CommandOutcome::Cancelled,
+        _ = tokio::time::sleep(timeout) => CommandOutcome::TimedOut,
+        status = child.wait() => CommandOutcome::Exited(status.map_err(|error| error.to_string())?),
+    };
+    if !matches!(outcome, CommandOutcome::Exited(_)) {
+        terminate_process_tree(&mut child).await;
+    }
+    let stdout = finish_drain(&mut stdout_task).await;
+    let stderr = finish_drain(&mut stderr_task).await;
+    let mut capture_errors = Vec::new();
+    if let Some(error) = stdout_open_error {
+        capture_errors.push(error);
+    }
+    if let Some(error) = stderr_open_error {
+        capture_errors.push(error);
+    }
+    if let Some(error) = stdout.capture_error {
+        capture_errors.push(error);
+    }
+    if let Some(error) = stderr.capture_error {
+        capture_errors.push(error);
+    }
+    match outcome {
+        CommandOutcome::Cancelled => Err("Command cancelled by user".into()),
+        CommandOutcome::TimedOut => {
+            let first_line = format!(
+                "Command timed out after {} seconds (exit status: none); command failed. The process tree was stopped.",
+                timeout.as_secs()
+            );
+            Err(output::build_command_summary(
+                &config.id,
+                &first_line,
+                &stdout.summary,
+                &stderr.summary,
+                &capture_errors,
+            ))
+        }
+        CommandOutcome::Exited(status) => {
+            let first_line = output::status_first_line(status);
+            Ok(output::build_command_summary(
+                &config.id,
+                &first_line,
+                &stdout.summary,
+                &stderr.summary,
+                &capture_errors,
+            ))
+        }
+    }
+}
+
+#[derive(Default)]
+struct DrainedLog {
+    summary: output::StreamSummary,
+    capture_error: Option<String>,
+}
+
+async fn drain_logged_output(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut sink: Option<output::LogSink>,
+) -> DrainedLog {
+    let mut summary = output::StreamSummary::default();
+    let mut capture_error = None;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => {
+                let bytes = &buffer[..count];
+                summary.push(bytes);
+                if capture_error.is_none() {
+                    let write_error = sink.as_mut().and_then(|log| log.write(bytes).err());
+                    if let Some(error) = write_error {
+                        capture_error = Some(error.to_string());
+                        sink = None;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    DrainedLog {
+        summary,
+        capture_error,
+    }
+}
+
+struct EditPlan {
+    path: PathBuf,
+    old_content: String,
+    new_content: String,
 }
 
 enum CommandOutcome {
@@ -616,12 +884,12 @@ async fn drain_output(mut reader: impl tokio::io::AsyncRead + Unpin) -> Captured
     output
 }
 
-async fn finish_drain(task: &mut tokio::task::JoinHandle<CapturedOutput>) -> CapturedOutput {
+async fn finish_drain<T: Default>(task: &mut tokio::task::JoinHandle<T>) -> T {
     match tokio::time::timeout(OUTPUT_DRAIN_GRACE, &mut *task).await {
         Ok(Ok(output)) => output,
         _ => {
             task.abort();
-            CapturedOutput::default()
+            T::default()
         }
     }
 }
@@ -755,10 +1023,15 @@ async fn terminate_process_tree(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
 }
 
-fn read_page(path: &Path, offset: u64) -> io::Result<String> {
+fn read_page(path: &Path, offset: u64, page_bytes: usize) -> io::Result<String> {
+    read_page_for(path, offset, page_bytes, "read_file")
+}
+
+fn read_page_for(path: &Path, offset: u64, page_bytes: usize, tool: &str) -> io::Result<String> {
     if !path.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
+    let page_bytes = page_bytes.clamp(MIN_READ_PAGE_BYTES, READ_PAGE_BYTES);
     let mut file = fs::File::open(path)?;
     if offset > file.metadata()?.len() {
         return Err(io::Error::other(
@@ -766,11 +1039,10 @@ fn read_page(path: &Path, offset: u64) -> io::Result<String> {
         ));
     }
     file.seek(SeekFrom::Start(offset))?;
-    let mut page = Vec::with_capacity(READ_PAGE_BYTES + 1);
-    file.take(READ_PAGE_BYTES as u64 + 1)
-        .read_to_end(&mut page)?;
-    let more = page.len() > READ_PAGE_BYTES;
-    page.truncate(READ_PAGE_BYTES);
+    let mut page = Vec::with_capacity(page_bytes + 1);
+    file.take(page_bytes as u64 + 1).read_to_end(&mut page)?;
+    let more = page.len() > page_bytes;
+    page.truncate(page_bytes);
     // Move a split UTF-8 character to the next page. Reject malformed input
     // and offsets in the middle of a character instead of silently losing data.
     if let Err(error) = std::str::from_utf8(&page) {
@@ -786,8 +1058,31 @@ fn read_page(path: &Path, offset: u64) -> io::Result<String> {
     }
     let next = offset + text.len() as u64;
     Ok(format!(
-        "[Partial file. Continue with read_file offset_bytes={next}]\n{text}"
+        "[Partial file. Continue with {tool} offset_bytes={next}]\n{text}"
     ))
+}
+
+fn unique_match_range(content: &str, needle: &str) -> Result<(usize, usize), String> {
+    if needle.is_empty() {
+        return Err("edit_file old_text cannot be empty".into());
+    }
+    let mut search_from = 0;
+    let mut found = None;
+    while search_from <= content.len() {
+        let Some(relative) = content[search_from..].find(needle) else {
+            break;
+        };
+        let start = search_from + relative;
+        if found.is_some() {
+            return Err("edit_file old_text is ambiguous: it must match exactly once".into());
+        }
+        found = Some((start, start + needle.len()));
+        let Some(character) = content[start..].chars().next() else {
+            break;
+        };
+        search_from = start + character.len_utf8();
+    }
+    found.ok_or_else(|| "edit_file old_text was not found".into())
 }
 
 fn action_string(arguments: &str, key: &str) -> Result<String, String> {
@@ -820,11 +1115,14 @@ fn create_temporary_file(parent: &Path) -> Result<(fs::File, PathBuf), String> {
             ".aircode-write-{}-{counter}-{attempt}.tmp",
             std::process::id()
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
             Ok(file) => return Ok((file, temporary)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.to_string()),
@@ -874,7 +1172,8 @@ pub fn tool_definitions() -> Value {
         {"type":"function","function":{"name":"create_directory","description":"Create a project directory","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
         {"type":"function","function":{"name":"move_file","description":"Move or rename a project file","parameters":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}}},
         {"type":"function","function":{"name":"delete_file","description":"Delete one project file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-        {"type":"function","function":{"name":"run_command","description":"Run a non-interactive command in the project root. Default timeout 120 seconds; timeout_seconds is clamped to 1-600 seconds. Output is bounded and drained. Killing on cancellation/timeout stops the process tree. This is not an OS sandbox; the command runs with the user's permissions.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"]}}}
+        {"type":"function","function":{"name":"run_command","description":"Run a non-interactive command in the project root. Default timeout 120 seconds; timeout_seconds is clamped to 1-600 seconds. Output is bounded and drained. Killing on cancellation/timeout stops the process tree. This is not an OS sandbox; the command runs with the user's permissions.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"]}}},
+        {"type":"function","function":{"name":"edit_file","description":"Edit an existing UTF-8 project file with one exact, unique replacement of old_text by new_text; old_text cannot be empty. To append, use a unique ending anchor in old_text and repeat it at the start of new_text followed by the added text.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}}
     ]);
     let shell = if cfg!(windows) {
         "cmd.exe /D /S /C"
@@ -970,6 +1269,260 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_smaller_read_pages_advance_by_utf8_byte_offset() {
+        let root = project("small-pages");
+        let content = format!(
+            "{}🦀éПривет{}",
+            "a".repeat(MIN_READ_PAGE_BYTES - 1),
+            "界".repeat(200)
+        );
+        fs::write(root.join("long.txt"), &content).unwrap();
+        let executor = AgentExecutor::new(&root).unwrap().with_read_page_bytes(1);
+        assert_eq!(executor.read_page_bytes, MIN_READ_PAGE_BYTES);
+        let default_executor = AgentExecutor::new(&root).unwrap();
+        assert_eq!(default_executor.read_page_bytes, READ_PAGE_BYTES);
+        let capped = AgentExecutor::new(&root)
+            .unwrap()
+            .with_read_page_bytes(usize::MAX);
+        assert_eq!(capped.read_page_bytes, READ_PAGE_BYTES);
+
+        let mut offset = 0usize;
+        let mut assembled = String::new();
+        let mut pages = 0;
+        loop {
+            let action = AgentAction {
+                name: "read_file".into(),
+                arguments: json!({"path":"long.txt", "offset_bytes":offset}).to_string(),
+            };
+            let output = executor.execute(&action).await.unwrap();
+            pages += 1;
+            if let Some((header, body)) = output.split_once('\n')
+                && header.starts_with("[Partial file. Continue with read_file offset_bytes=")
+            {
+                let marker = format!("offset_bytes={}]", offset + body.len());
+                assert!(header.ends_with(&marker), "{header}");
+                assert!(!body.is_empty());
+                assert!(body.len() <= MIN_READ_PAGE_BYTES);
+                assembled.push_str(body);
+                offset += body.len();
+                continue;
+            }
+            assert!(output.len() <= MIN_READ_PAGE_BYTES);
+            assembled.push_str(&output);
+            break;
+        }
+        assert!(pages > 2);
+        assert_eq!(assembled, content);
+        cleanup_path(&root);
+    }
+
+    #[test]
+    fn edit_file_tool_is_appended_after_run_command() {
+        let tools = tool_definitions();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 9);
+        assert_eq!(tools[7]["function"]["name"], "run_command");
+        assert_eq!(tools[8]["function"]["name"], "edit_file");
+        assert_eq!(
+            tools[8]["function"]["parameters"]["required"],
+            json!(["path", "old_text", "new_text"])
+        );
+        assert!(
+            tools[8]["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("append")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_unique_utf8_text_appends_and_previews_diff() {
+        let root = project("edit-unique");
+        let target = root.join("src/main.rs");
+        let original = "fn main() {\n    let greeting = \"Привет 🦀\";\n}\n";
+        fs::write(&target, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let executor = AgentExecutor::new(&root).unwrap();
+        let arguments = json!({
+            "path": "src/main.rs",
+            "old_text": "\"Привет 🦀\"",
+            "new_text": "\"Hello, мир 🦀\""
+        })
+        .to_string();
+        let action = AgentAction {
+            name: "edit_file".into(),
+            arguments: arguments.clone(),
+        };
+        assert!(!action.is_read_only());
+        assert!(PermissionMode::AskImportant.requires_approval(&action));
+
+        let preview = executor.edit_diff(&arguments).unwrap();
+        assert!(
+            preview.contains("-    let greeting = \"Привет 🦀\";"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("+    let greeting = \"Hello, мир 🦀\";"),
+            "{preview}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        let output = executor.execute(&action).await.unwrap();
+        assert!(output.contains("Edited"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        assert!(
+            !output.contains("Hello, мир 🦀"),
+            "edit output must not return file contents"
+        );
+        let updated = original.replace("\"Привет 🦀\"", "\"Hello, мир 🦀\"");
+        assert_eq!(fs::read_to_string(&target).unwrap(), updated);
+
+        let append = AgentAction {
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/main.rs",
+                "old_text": "}\n",
+                "new_text": "}\n\nfn helper() {}\n"
+            })
+            .to_string(),
+        };
+        executor.execute(&append).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{updated}\nfn helper() {{}}\n")
+        );
+        cleanup_path(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_invalid_changes_and_protected_paths() {
+        let root = project("edit-failures");
+        let target = root.join("src/main.rs");
+        let executor = AgentExecutor::new(&root).unwrap();
+        let edit = |path: &str, old_text: &str, new_text: &str| AgentAction {
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": path,
+                "old_text": old_text,
+                "new_text": new_text
+            })
+            .to_string(),
+        };
+
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", "", "x"))
+                .await
+                .is_err()
+        );
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", "missing", "x"))
+                .await
+                .is_err()
+        );
+        assert!(
+            executor
+                .execute(&edit("src/missing.rs", "a", "b"))
+                .await
+                .is_err()
+        );
+        assert!(!root.join("src/missing.rs").exists());
+        assert!(executor.execute(&edit("src", "a", "b")).await.is_err());
+
+        fs::write(&target, "same same\n").unwrap();
+        let duplicate = edit("src/main.rs", "same", "changed");
+        assert!(executor.execute(&duplicate).await.is_err());
+        assert!(executor.edit_diff(&duplicate.arguments).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "same same\n");
+
+        fs::write(&target, "aaaa\n").unwrap();
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", "aa", "bb"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "aaaa\n");
+
+        fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+        let protected = edit(".env", "secret", "changed");
+        assert!(executor.execute(&protected).await.is_err());
+        assert!(executor.edit_diff(&protected.arguments).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "TOKEN=secret\n"
+        );
+
+        let huge = "x".repeat(MAX_WRITE_BYTES + 1);
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", &huge, "y"))
+                .await
+                .is_err()
+        );
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", "aa", &huge))
+                .await
+                .is_err()
+        );
+        fs::write(&target, format!("{}b", "a".repeat(MAX_WRITE_BYTES - 1))).unwrap();
+        assert!(
+            executor
+                .execute(&edit("src/main.rs", "b", "cc"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap().len(), MAX_WRITE_BYTES);
+        fs::write(
+            root.join("src/oversized.txt"),
+            "x".repeat(MAX_WRITE_BYTES + 1),
+        )
+        .unwrap();
+        assert!(
+            executor
+                .execute(&edit("src/oversized.txt", "x", "y"))
+                .await
+                .is_err()
+        );
+        fs::write(root.join("src/binary.dat"), [0xffu8, 0xfe]).unwrap();
+        assert!(
+            executor
+                .execute(&edit("src/binary.dat", "a", "b"))
+                .await
+                .is_err()
+        );
+
+        fs::write(&target, "anchor\n").unwrap();
+        let link = root.join("src/link.rs");
+        if symlink_created(
+            create_file_symlink(&target, &link),
+            "an internal edit symlink",
+        ) {
+            assert!(
+                executor
+                    .execute(&edit("src/link.rs", "anchor", "changed"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "anchor\n");
+        }
+        cleanup_path(&root);
+    }
+
+    #[tokio::test]
     async fn bounded_search_reports_skips_and_preserves_a_match_in_a_long_line() {
         let root = project("search-budget");
         fs::write(
@@ -1020,6 +1573,412 @@ mod tests {
         cleanup_path(&root);
     }
 
+    #[test]
+    fn command_output_tool_schema_is_separate_from_default_tools() {
+        let tool = command_output_tool();
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["function"]["name"], "read_command_output");
+        assert_eq!(
+            tool["function"]["parameters"]["required"],
+            json!(["id", "stream"])
+        );
+        assert_eq!(
+            tool["function"]["parameters"]["properties"]["stream"]["enum"],
+            json!(["stdout", "stderr"])
+        );
+        assert_eq!(
+            tool["function"]["parameters"]["properties"]["offset_bytes"]["minimum"],
+            json!(0)
+        );
+        let defaults = tool_definitions();
+        assert!(
+            defaults
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["function"]["name"] != "read_command_output")
+        );
+    }
+
+    #[tokio::test]
+    async fn command_log_streams_records_and_rereads_large_output() {
+        let root = project("log-large");
+        let logs = outside_path(&root, "log-large-dir");
+        cleanup_path(&logs);
+        let lines = 6000usize;
+        let command = if cfg!(windows) {
+            format!(
+                "echo err-line 1>&2 & for /l %i in (0,1,{}) do @echo out-%i",
+                lines - 1
+            )
+        } else {
+            format!(
+                "echo err-line >&2; i=0; while [ $i -lt {lines} ]; do echo out-$i; i=$((i+1)); done"
+            )
+        };
+        let executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_read_page_bytes(1024)
+            .with_command_log(logs.clone(), "step-7".into());
+        let summary = executor.execute(&run_action(&command)).await.unwrap();
+        let first_line = summary.lines().next().unwrap();
+        assert!(first_line.contains("exit status:"), "{first_line}");
+        assert!(first_line.contains("succeeded"), "{first_line}");
+        assert!(summary.contains("log id: step-7"), "{summary}");
+        assert!(summary.contains("out-0"), "{summary}");
+        assert!(summary.contains(&format!("out-{}", lines - 1)), "{summary}");
+        assert!(summary.contains("err-line"), "{summary}");
+        assert!(summary.len() <= 1700, "summary too long: {}", summary.len());
+        assert!(!summary.contains(&logs.to_string_lossy().to_string()));
+
+        let stdout_log = logs.join("step-7.stdout.log");
+        let stderr_log = logs.join("step-7.stderr.log");
+        assert!(stdout_log.is_file());
+        assert!(stderr_log.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&logs).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&stdout_log).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&stderr_log).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let read = |stream: &str, offset: usize| AgentAction {
+            name: "read_command_output".into(),
+            arguments: json!({
+                "id": "step-7",
+                "stream": stream,
+                "offset_bytes": offset
+            })
+            .to_string(),
+        };
+        let mut offset = 0usize;
+        let mut assembled = String::new();
+        loop {
+            let page = executor.execute(&read("stdout", offset)).await.unwrap();
+            if let Some((header, body)) = page.split_once('\n')
+                && header
+                    .starts_with("[Partial file. Continue with read_command_output offset_bytes=")
+            {
+                let marker = format!("offset_bytes={}]", offset + body.len());
+                assert!(header.ends_with(&marker), "{header}");
+                assert!(body.len() <= 1024);
+                assembled.push_str(body);
+                offset += body.len();
+                continue;
+            }
+            assembled.push_str(&page);
+            break;
+        }
+        let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+        let expected: String = (0..lines).map(|i| format!("out-{i}{newline}")).collect();
+        assert_eq!(assembled, expected);
+        assert_eq!(fs::read_to_string(&stdout_log).unwrap(), expected);
+
+        let stderr_page = executor.execute(&read("stderr", 0)).await.unwrap();
+        assert_eq!(stderr_page.trim(), "err-line");
+        cleanup_path(&root);
+        cleanup_path(&logs);
+    }
+
+    #[tokio::test]
+    async fn command_output_tool_blocks_traversal_and_requires_configuration() {
+        let root = project("log-traversal");
+        let logs = outside_path(&root, "log-traversal-dir");
+        let outside = outside_path(&root, "log-traversal-outside");
+        let link_dir = outside_path(&root, "log-traversal-link");
+        cleanup_path(&logs);
+        cleanup_path(&outside);
+        cleanup_path(&link_dir);
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.stdout.log"), "outside-secret").unwrap();
+
+        let read = |id: &str, stream: &str| AgentAction {
+            name: "read_command_output".into(),
+            arguments: json!({"id": id, "stream": stream}).to_string(),
+        };
+        assert!(read("step-1", "stdout").is_read_only());
+        let unconfigured = AgentExecutor::new(&root).unwrap();
+        assert!(
+            unconfigured
+                .execute(&read("step-1", "stdout"))
+                .await
+                .is_err()
+        );
+
+        fs::write(logs.join("step-1.stdout.log"), "ok").unwrap();
+        let executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(logs.clone(), "step-1".into());
+        assert_eq!(
+            executor.execute(&read("step-1", "stdout")).await.unwrap(),
+            "ok"
+        );
+        let long_valid = "a".repeat(64);
+        let long_invalid = "a".repeat(65);
+        for id in [
+            "../secret",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "step 1",
+            "step.1",
+            "",
+            long_valid.as_str(),
+            long_invalid.as_str(),
+        ] {
+            assert!(
+                executor.execute(&read(id, "stdout")).await.is_err(),
+                "allowed id {id}"
+            );
+        }
+        assert!(executor.execute(&read("step-1", "both")).await.is_err());
+        assert!(executor.execute(&read("missing", "stdout")).await.is_err());
+
+        let file_link = logs.join("step-link.stdout.log");
+        if symlink_created(
+            create_file_symlink(&outside.join("secret.stdout.log"), &file_link),
+            "a command log file symlink",
+        ) {
+            assert!(
+                executor
+                    .execute(&read("step-link", "stdout"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                fs::read_to_string(outside.join("secret.stdout.log")).unwrap(),
+                "outside-secret"
+            );
+        }
+
+        if symlink_created(
+            create_dir_symlink(&logs, &link_dir),
+            "a command log directory symlink",
+        ) {
+            let linked = AgentExecutor::new(&root)
+                .unwrap()
+                .with_command_log(link_dir.clone(), "step-1".into());
+            assert!(linked.execute(&read("step-1", "stdout")).await.is_err());
+            let summary = linked.execute(&run_action("echo hi")).await.unwrap();
+            assert!(summary.contains("capture failed"), "{summary}");
+            assert!(summary.len() <= 1700);
+            let _ = fs::remove_dir(&link_dir);
+            let _ = fs::remove_file(&link_dir);
+        }
+
+        let bad = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(logs.clone(), "../bad".into());
+        let summary = bad.execute(&run_action("echo hi")).await.unwrap();
+        assert!(summary.contains("capture failed"), "{summary}");
+        assert!(summary.contains("invalid command log id"), "{summary}");
+        assert!(!summary.contains(".."), "{summary}");
+        assert!(summary.len() <= 1700);
+
+        cleanup_path(&root);
+        cleanup_path(&logs);
+        cleanup_path(&outside);
+        cleanup_path(&link_dir);
+    }
+
+    #[tokio::test]
+    async fn command_log_summary_is_bounded_and_reports_status_and_failures() {
+        let root = project("log-summary");
+        let logs = outside_path(&root, "log-summary-dir");
+        let dup_dir = outside_path(&root, "log-dup-dir");
+        cleanup_path(&logs);
+        cleanup_path(&dup_dir);
+        let fail_command = if cfg!(windows) {
+            "echo stdout-ok & echo stderr-boom 1>&2 & exit 3"
+        } else {
+            "echo stdout-ok; echo stderr-boom >&2; exit 3"
+        };
+        let executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(logs.clone(), "step-fail".into());
+        let summary = executor.execute(&run_action(fail_command)).await.unwrap();
+        let first_line = summary.lines().next().unwrap();
+        assert!(first_line.contains("failed"), "{first_line}");
+        assert!(first_line.contains("exit status: 3"), "{first_line}");
+        assert!(summary.contains("log id: step-fail"), "{summary}");
+        assert!(summary.contains("stdout-ok"), "{summary}");
+        assert!(summary.contains("stderr-boom"), "{summary}");
+        assert!(summary.len() <= 1700, "summary too long: {}", summary.len());
+        assert!(!summary.contains(&logs.to_string_lossy().to_string()));
+
+        let ok_executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(logs.clone(), "step-ok".into());
+        let ok_summary = ok_executor.execute(&run_action("echo ok")).await.unwrap();
+        let ok_first = ok_summary.lines().next().unwrap();
+        assert!(ok_first.contains("succeeded"), "{ok_first}");
+        assert!(ok_first.contains("exit status: 0"), "{ok_first}");
+
+        let lines = 2000usize;
+        let both = if cfg!(windows) {
+            format!(
+                "(for /l %i in (0,1,{last}) do @echo out-%i) & (for /l %i in (0,1,{last}) do @echo err-%i 1>&2)",
+                last = lines - 1
+            )
+        } else {
+            format!(
+                "i=0; while [ $i -lt {lines} ]; do echo out-$i; i=$((i+1)); done; i=0; while [ $i -lt {lines} ]; do echo err-$i >&2; i=$((i+1)); done"
+            )
+        };
+        let large_executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(logs.clone(), "step-large".into());
+        let large = large_executor.execute(&run_action(&both)).await.unwrap();
+        assert!(large.len() <= 1700, "summary too long: {}", large.len());
+        assert!(large.contains("out-0"), "{large}");
+        assert!(large.contains(&format!("out-{}", lines - 1)), "{large}");
+        assert!(large.contains("err-0"), "{large}");
+        assert!(large.contains(&format!("err-{}", lines - 1)), "{large}");
+        let large_first = large.lines().next().unwrap();
+        assert!(
+            large_first.contains("succeeded") && large_first.contains("exit status: 0"),
+            "{large_first}"
+        );
+
+        fs::create_dir_all(&dup_dir).unwrap();
+        let dup_log = dup_dir.join("step-dup.stdout.log");
+        fs::write(&dup_log, "keep-me").unwrap();
+        let dup_executor = AgentExecutor::new(&root)
+            .unwrap()
+            .with_command_log(dup_dir.clone(), "step-dup".into());
+        let dup_summary = dup_executor.execute(&run_action("echo hi")).await.unwrap();
+        assert!(dup_summary.contains("capture failed"), "{dup_summary}");
+        assert!(dup_summary.len() <= 1700);
+        assert_eq!(fs::read_to_string(&dup_log).unwrap(), "keep-me");
+
+        cleanup_path(&root);
+        cleanup_path(&logs);
+        cleanup_path(&dup_dir);
+    }
+
+    #[test]
+    fn command_log_limit_marks_incomplete_and_summary_reports_it() {
+        let root = project("log-limit");
+        let logs = outside_path(&root, "log-limit-dir");
+        cleanup_path(&logs);
+        let config = output::CommandLogConfig {
+            directory: logs.clone(),
+            id: "step-limit".into(),
+        };
+        let mut sink = output::open_log_sink(&config, "stdout").unwrap();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut pushed = 0usize;
+        while pushed <= output::COMMAND_LOG_LIMIT as usize + chunk.len() {
+            sink.write(&chunk).unwrap();
+            pushed += chunk.len();
+        }
+        drop(sink);
+        let log_path = logs.join("step-limit.stdout.log");
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            output::COMMAND_LOG_LIMIT
+        );
+        let bytes = fs::read(&log_path).unwrap();
+        assert!(bytes.ends_with(b"remaining output was drained]\n"));
+        assert!(
+            String::from_utf8_lossy(&bytes[bytes.len() - 128..]).contains("truncated at 16 MiB")
+        );
+
+        let mut summary = output::StreamSummary::default();
+        while summary.total <= output::COMMAND_LOG_LIMIT {
+            summary.push(&chunk);
+        }
+        let stderr = output::StreamSummary::default();
+        let out = output::build_command_summary(
+            "step-limit",
+            "Command succeeded (exit status: 0).",
+            &summary,
+            &stderr,
+            &[],
+        );
+        assert!(out.contains("stdout log incomplete"), "{out}");
+        assert!(out.contains("incomplete"), "{out}");
+        assert!(out.len() <= 1700);
+        cleanup_path(&logs);
+        cleanup_path(&root);
+    }
+
+    #[test]
+    fn clear_command_logs_removes_only_controlled_files_and_refuses_symlinks() {
+        let root = project("clear-logs");
+        let logs = outside_path(&root, "clear-logs-dir");
+        let link = outside_path(&root, "clear-logs-link");
+        cleanup_path(&logs);
+        cleanup_path(&link);
+        fs::create_dir_all(logs.join("nested.stdout.log")).unwrap();
+        fs::write(logs.join("step-1.stdout.log"), "a").unwrap();
+        fs::write(logs.join("step-2.stderr.log"), "b").unwrap();
+        fs::write(logs.join("keep.txt"), "keep").unwrap();
+        fs::write(logs.join("other.log"), "keep").unwrap();
+        fs::write(logs.join("step-3.stdout.log.tmp"), "keep").unwrap();
+        fs::write(logs.join("bad.name.stdout.log"), "keep").unwrap();
+        fs::write(
+            logs.join("nested.stdout.log").join("step-4.stdout.log"),
+            "nested",
+        )
+        .unwrap();
+
+        clear_command_logs(&logs).unwrap();
+        assert!(!logs.join("step-1.stdout.log").exists());
+        assert!(!logs.join("step-2.stderr.log").exists());
+        assert_eq!(fs::read_to_string(logs.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(logs.join("other.log")).unwrap(), "keep");
+        assert_eq!(
+            fs::read_to_string(logs.join("step-3.stdout.log.tmp")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(logs.join("bad.name.stdout.log")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(logs.join("nested.stdout.log").join("step-4.stdout.log")).unwrap(),
+            "nested"
+        );
+        assert!(logs.join("nested.stdout.log").is_dir());
+        clear_command_logs(&outside_path(&root, "missing-logs")).unwrap();
+
+        let file_link = logs.join("step-6.stdout.log");
+        if symlink_created(
+            create_file_symlink(&logs.join("keep.txt"), &file_link),
+            "a controlled-name log symlink",
+        ) {
+            clear_command_logs(&logs).unwrap();
+            assert_eq!(fs::read_to_string(logs.join("keep.txt")).unwrap(), "keep");
+            let _ = fs::remove_file(&file_link);
+        }
+
+        if symlink_created(create_dir_symlink(&logs, &link), "a log directory symlink") {
+            fs::write(logs.join("step-5.stdout.log"), "x").unwrap();
+            assert!(clear_command_logs(&link).is_err());
+            assert_eq!(
+                fs::read_to_string(logs.join("step-5.stdout.log")).unwrap(),
+                "x"
+            );
+            let _ = fs::remove_dir(&link);
+            let _ = fs::remove_file(&link);
+        }
+        cleanup_path(&logs);
+        cleanup_path(&root);
+    }
+
     fn project(name: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("aircode-agent-{name}-{}", std::process::id()));
@@ -1056,6 +2015,13 @@ mod tests {
                 "content": content
             })
             .to_string(),
+        }
+    }
+
+    fn run_action(command: &str) -> AgentAction {
+        AgentAction {
+            name: "run_command".into(),
+            arguments: json!({"command": command}).to_string(),
         }
     }
 

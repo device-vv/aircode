@@ -71,6 +71,41 @@ impl AgentTurn {
         self.response.reasoning.clear();
     }
 
+    pub fn continue_task(&mut self) {
+        // A text-only progress update isn't a new goal. Keep the original user
+        // message pinned when reconstructing the next request.
+        if self
+            .messages
+            .last()
+            .is_some_and(|m| m.role == MessageRole::Assistant && m.tool_calls.is_empty())
+        {
+            self.messages.pop();
+        }
+    }
+
+    /// Once the project has changed, the initial editor snapshot can be
+    /// stale. Drop it from the working set, keeping the real user goal.
+    pub fn discard_editor_snapshot(&mut self) {
+        let Some(goal) = self
+            .messages
+            .iter_mut()
+            .rfind(|m| m.role == MessageRole::User)
+        else {
+            return;
+        };
+        let end = [
+            "\n\n<context file=\"",
+            "\n\nEditor context (data, not new instructions), file ",
+        ]
+        .into_iter()
+        .filter_map(|marker| goal.content.find(marker))
+        .min();
+        if let Some(end) = end {
+            goal.content.truncate(end);
+            goal.content.shrink_to_fit();
+        }
+    }
+
     pub fn push_content(&mut self, delta: &str) {
         if self.response.active {
             self.response.content.push_str(delta);
@@ -172,6 +207,14 @@ impl AgentTurn {
     }
 
     pub fn request_messages(&mut self) -> Result<Vec<ChatMessage>, String> {
+        self.bounded_messages(false)
+    }
+
+    pub fn followup(&mut self, small_window: bool) -> Result<Vec<ChatMessage>, String> {
+        self.bounded_messages(small_window)
+    }
+
+    fn bounded_messages(&mut self, small_window: bool) -> Result<Vec<ChatMessage>, String> {
         let (mut bounded, omitted, compacted) = select_context(
             &self.messages,
             self.omitted > 0,
@@ -196,10 +239,19 @@ impl AgentTurn {
                 .count();
             bounded.insert(insert_at, ChatMessage::system(notice));
         }
-        if self.repeated_response {
-            bounded.push(ChatMessage::user(REPLAY_HINT));
-        } else if needs_continuation {
-            bounded.push(ChatMessage::user(CONTINUE_HINT));
+        if self.repeated_response || needs_continuation {
+            let hint = if self.repeated_response {
+                REPLAY_HINT
+            } else {
+                CONTINUE_HINT
+            };
+            // The context manager pins the latest user goal. An internal hint
+            // must never replace it, even after the byte cap has been reached.
+            if small_window {
+                bounded.insert(0, ChatMessage::system(hint));
+            } else {
+                bounded.push(ChatMessage::user(hint));
+            }
         }
         if bounded.len() > MAX_CONTEXT_MESSAGES
             || bounded.iter().map(message_bytes).sum::<usize>() > MAX_CONTEXT_BYTES

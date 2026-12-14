@@ -4,12 +4,14 @@
 //! configuration integration. The caller supplies both the application data
 //! root and each project's canonical path.
 
+mod checkpoint;
 mod compaction;
 mod error;
 mod model;
 mod project;
 mod store;
 
+pub use checkpoint::{redact_task_text, TaskCheckpoint};
 pub use compaction::{CompactionPlan, CompactionResult, ContextBudget};
 pub use error::HistoryError;
 pub use model::{

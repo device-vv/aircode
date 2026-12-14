@@ -51,6 +51,13 @@ pub enum StreamEvent {
         max_attempts: u8,
         delay_ms: u64,
     },
+    Compacting {
+        window: usize,
+    },
+    ContextUsage {
+        input: usize,
+        window: usize,
+    },
     Error(String),
     Done,
 }
@@ -202,6 +209,13 @@ impl AiClient {
                 "Only HTTP and HTTPS are supported".into(),
             ));
         }
+        if resumable && let Some(window) = config.effective_context_window() {
+            return self
+                .stream_local(
+                    &endpoint, api_key, config, messages, &tools, &cancel, &events, window,
+                )
+                .await;
+        }
         let mut body = config.request_body_with_tools(messages, tools);
         let mut attempt = 0usize;
         let mut tail = String::new();
@@ -269,6 +283,193 @@ impl AiClient {
                 _ = cancel.cancelled() => return Err(AiError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared transport for resumable local context-budgeted requests"
+    )]
+    async fn stream_local(
+        &self,
+        endpoint: &reqwest::Url,
+        api_key: &ApiKey,
+        config: &ProviderConfig,
+        messages: &[ChatMessage],
+        tools: &Option<serde_json::Value>,
+        cancel: &CancellationToken,
+        events: &mpsc::UnboundedSender<StreamEvent>,
+        window: usize,
+    ) -> Result<(), AiError> {
+        let limits = config.agent_limits();
+        let max_continuations = limits.continuations;
+        let mut input_budget = limits.input_tokens;
+        let mut reply_extra = 0;
+        let mut tail = String::new();
+        let mut instruction: Option<String> = None;
+        let mut continuation_attempts = 0usize;
+        let mut no_progress_attempts = 0usize;
+        let mut transient_attempts = 0usize;
+        let mut overflow_attempts = 0usize;
+        let mut last_output = String::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let continuation = instruction.as_deref().map(|instruction| {
+                let excerpt = if tail.trim().is_empty() {
+                    "The previous response was interrupted."
+                } else {
+                    tail.as_str()
+                };
+                (excerpt, instruction)
+            });
+            // Some reasoning models exhaust a whole generation before they
+            // emit a single token of visible text. Only in Auto mode, borrow
+            // space from history for the next attempt. Keep the same reserve
+            // and fall back to the full input if mandatory context needs it.
+            let target = input_budget.saturating_sub(reply_extra);
+            let prepared = crate::context::prepare(messages, tools.as_ref(), target, continuation)
+                .or_else(|error| {
+                    if reply_extra == 0 {
+                        return Err(error);
+                    }
+                    crate::context::prepare(messages, tools.as_ref(), input_budget, continuation)
+                })?;
+            let max_tokens =
+                limits.output_tokens + reply_extra.min(input_budget - prepared.estimated);
+            if prepared.compacted {
+                let _ = events.send(StreamEvent::Compacting { window });
+            }
+            let _ = events.send(StreamEvent::ContextUsage {
+                input: prepared.estimated,
+                window,
+            });
+            let mut body = config.request_body_with_tools(&prepared.messages, tools.clone());
+            body["max_tokens"] = serde_json::json!(max_tokens);
+
+            let mut progress = StreamProgress::default();
+            let result = self
+                .stream_once(
+                    endpoint,
+                    api_key,
+                    &body,
+                    config,
+                    cancel,
+                    events,
+                    &mut progress,
+                )
+                .await;
+            let Err(error) = result else { return Ok(()) };
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+
+            if let Some(next_budget) = context_overflow_budget(&error, input_budget)
+                && overflow_attempts < MAX_TRANSIENT_RETRIES
+            {
+                overflow_attempts += 1;
+                input_budget = next_budget;
+                let delay = self
+                    .timeouts
+                    .retry_base
+                    .saturating_mul(overflow_attempts as u32);
+                let _ = events.send(StreamEvent::Retrying {
+                    attempt: attempt_u8(overflow_attempts),
+                    max_attempts: attempt_u8(MAX_TRANSIENT_RETRIES),
+                    delay_ms: delay_ms(delay),
+                });
+                wait_retry(cancel, delay).await?;
+                continue;
+            }
+
+            let token_progress = matches!(error, AiError::TokenLimit)
+                && meaningful_new_text(&progress, &last_output, &tail);
+            let exposed_transport = progress.exposed && matches!(error, AiError::Transport(_));
+            let resumable_error = matches!(
+                error,
+                AiError::TokenLimit | AiError::EmptyResponse | AiError::MalformedTool
+            ) || exposed_transport;
+
+            if resumable_error {
+                if continuation_attempts >= max_continuations {
+                    return Err(error);
+                }
+                continuation_attempts += 1;
+                if matches!(error, AiError::TokenLimit)
+                    && config.limits.output_tokens == 0
+                    && progress.has_reasoning
+                    && !progress.has_content
+                    && !progress.has_tool_delta
+                {
+                    reply_extra = (reply_extra + limits.output_tokens / 2)
+                        .min(limits.output_tokens)
+                        .min(input_budget / 2);
+                }
+                let (attempt, max_attempts, delay) = if token_progress {
+                    no_progress_attempts = 0;
+                    (
+                        continuation_attempts,
+                        max_continuations.max(1),
+                        Duration::ZERO,
+                    )
+                } else if exposed_transport {
+                    if transient_attempts >= MAX_TRANSIENT_RETRIES {
+                        return Err(error);
+                    }
+                    transient_attempts += 1;
+                    let delay = self
+                        .timeouts
+                        .retry_base
+                        .saturating_mul(transient_attempts as u32);
+                    (transient_attempts, MAX_TRANSIENT_RETRIES, delay)
+                } else {
+                    let repeated = !progress.tail.trim().is_empty()
+                        && progress.tail.trim() == last_output.trim();
+                    if no_progress_attempts >= MAX_TRANSIENT_RETRIES
+                        || (repeated && no_progress_attempts > 0)
+                    {
+                        return Err(error);
+                    }
+                    no_progress_attempts += 1;
+                    let delay = self
+                        .timeouts
+                        .retry_base
+                        .saturating_mul(no_progress_attempts as u32);
+                    (no_progress_attempts, MAX_TRANSIENT_RETRIES, delay)
+                };
+                if (token_progress || exposed_transport) && !progress.tail.trim().is_empty() {
+                    append_tail(&mut tail, &progress.tail);
+                    last_output = progress.tail.clone();
+                }
+                instruction = Some(continuation_instruction(&progress, &error).into());
+                let _ = events.send(StreamEvent::Resuming {
+                    attempt: attempt_u8(attempt),
+                    max_attempts: attempt_u8(max_attempts),
+                });
+                wait_retry(cancel, delay).await?;
+                continue;
+            }
+
+            if is_transient(&error) {
+                if transient_attempts >= MAX_TRANSIENT_RETRIES {
+                    return Err(error);
+                }
+                transient_attempts += 1;
+                let delay = self
+                    .timeouts
+                    .retry_base
+                    .saturating_mul(transient_attempts as u32);
+                let _ = events.send(StreamEvent::Retrying {
+                    attempt: attempt_u8(transient_attempts),
+                    max_attempts: attempt_u8(MAX_TRANSIENT_RETRIES),
+                    delay_ms: delay_ms(delay),
+                });
+                wait_retry(cancel, delay).await?;
+                continue;
+            }
+            return Err(error);
         }
     }
 
@@ -439,6 +640,75 @@ fn is_transient(error: &AiError) -> bool {
     )
 }
 
+fn context_overflow_budget(error: &AiError, budget: usize) -> Option<usize> {
+    let (AiError::HttpStatus(400 | 413 | 422, message) | AiError::Protocol(message)) = error else {
+        return None;
+    };
+    let message = message.to_ascii_lowercase();
+    let overflow = [
+        "maximum context length",
+        "context_length_exceeded",
+        "context window too small",
+        "context window is too small",
+        "context length exceeded",
+        "exceeds the context",
+        "exceeds context window",
+        "prompt is too long",
+        "too many tokens",
+        "context size exceeded",
+        "превышен лимит контекста",
+        "превышена длина контекста",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle));
+    if !overflow {
+        return None;
+    }
+    let next = budget.saturating_sub((budget / 4).max(1));
+    (next > 0 && next < budget).then_some(next)
+}
+
+fn continuation_instruction(progress: &StreamProgress, error: &AiError) -> &'static str {
+    if progress.has_tool_delta || progress.expects_tools || matches!(error, AiError::MalformedTool)
+    {
+        return "Interrupted tool batch discarded. No actions in it ran. Continue the task. Use one complete small call. To create a long file, write a minimal working section first, then extend it with edit_file in later turns. Never repeat completed actions.";
+    }
+    if progress.has_reasoning && !progress.has_content && !progress.has_tool_delta {
+        return "The previous response only produced reasoning. Continue the original task with concise output now. Do not repeat reasoning or completed actions from earlier tool results. Respect all existing instructions and permissions.";
+    }
+    "The last response was interrupted. Continue the original task from the visible answer excerpt without repeating text. No tools from the interrupted response ran. If needed, issue fresh, complete, smaller calls. Do not repeat completed actions from earlier tool results. Respect all existing instructions and permissions."
+}
+
+fn meaningful_new_text(progress: &StreamProgress, previous: &str, tail: &str) -> bool {
+    let output = progress.tail.trim();
+    if output.is_empty() {
+        return false;
+    }
+    if !previous.trim().is_empty() && previous.trim() == output {
+        return false;
+    }
+    if output.len() >= 8 && !tail.is_empty() && tail.trim_end().ends_with(output) {
+        return false;
+    }
+    true
+}
+
+fn attempt_u8(attempt: usize) -> u8 {
+    attempt.min(u8::MAX as usize) as u8
+}
+
+fn delay_ms(delay: Duration) -> u64 {
+    delay.as_millis().min(u64::MAX as u128) as u64
+}
+
+async fn wait_retry(cancel: &CancellationToken, delay: Duration) -> Result<(), AiError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AiError::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
 /// Forward one SSE payload. Returns true for the terminal `[DONE]` sentinel.
 fn forward_event(
     data: &str,
@@ -498,6 +768,7 @@ fn forward_event(
         };
         if let Some(calls) = delta.tool_calls.filter(|calls| !calls.is_empty()) {
             progress.exposed = true;
+            progress.has_tool_delta = true;
             merge_tool_calls(tool_calls, calls);
             *last_progress = Instant::now();
             emit_write_progress(tool_calls, events, progress);
@@ -506,6 +777,7 @@ fn forward_event(
             && !reasoning.is_empty()
         {
             progress.exposed = true;
+            progress.has_reasoning = true;
             *last_progress = Instant::now();
             let _ = events.send(StreamEvent::ReasoningDelta(reasoning));
         }
@@ -612,6 +884,8 @@ struct StreamProgress {
     expects_tools: bool,
     tail: String,
     has_content: bool,
+    has_reasoning: bool,
+    has_tool_delta: bool,
     last_emit: Option<Instant>,
     last_signature: Option<(String, String, usize, bool)>,
 }
@@ -941,6 +1215,9 @@ mod protocol_tests {
 }
 
 #[cfg(test)]
+mod local_tests;
+
+#[cfg(test)]
 mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -997,7 +1274,7 @@ mod tests {
         (format!("http://{address}/v1"), task)
     }
 
-    async fn read_request(socket: &mut TcpStream) -> String {
+    pub(super) async fn read_request(socket: &mut TcpStream) -> String {
         let mut request = Vec::new();
         let mut buffer = [0u8; 4096];
         loop {
@@ -1056,11 +1333,11 @@ mod tests {
         (format!("http://{address}/v1"), task)
     }
 
-    fn key() -> ApiKey {
+    pub(super) fn key() -> ApiKey {
         ApiKey::new("sk-test-secret".into()).unwrap()
     }
 
-    async fn scripted_streams(
+    pub(super) async fn scripted_streams(
         bodies: Vec<&str>,
     ) -> (
         ProviderConfig,

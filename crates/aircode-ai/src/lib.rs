@@ -1,5 +1,6 @@
 mod client;
 mod completion;
+mod context;
 mod credentials;
 mod provider;
 mod settings;
@@ -11,7 +12,7 @@ pub use completion::{
 };
 pub use credentials::{ApiKey, CredentialStore};
 pub use provider::{
-    AssistantToolCall, AssistantToolFunction, ChatMessage, MessageRole, ProviderConfig,
-    ProviderKind, ReasoningEffort, Region, ToolCall, ToolCallKind,
+    AgentLimits, AssistantToolCall, AssistantToolFunction, ChatMessage, MessageRole,
+    ProviderConfig, ProviderKind, ReasoningEffort, Region, ToolCall, ToolCallKind,
 };
 pub use settings::{AgentProfile, AppSettings, MAX_AGENT_PROFILES, SettingsStore, normalize_alias};

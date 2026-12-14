@@ -75,7 +75,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "new_session") => "New session",
         (Language::English, "clear_history_title") => "Delete project chat history?",
         (Language::English, "clear_history_confirmation") => {
-            "This permanently deletes the complete chat and draft for this project. Visible messages cannot be recovered."
+            "This permanently deletes the project's chat, draft, task progress and command logs."
         }
         (Language::English, "keep_chat") => "Keep chat",
         (Language::English, "delete_history") => "Delete history",
@@ -88,6 +88,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "context_summary_too_large") => {
             "Conversation is too large to summarize without omitting messages"
         }
+        (Language::English, "compacting_context") => "Compacting context to {window} tokens...",
         (Language::English, "ready") => "Ready",
         (Language::English, "thinking") => "Thinking...",
         (Language::English, "no_response") => "No response was returned.",
@@ -107,6 +108,15 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "model") => "Model",
         (Language::English, "model_id") => "Model ID",
         (Language::English, "base_url") => "Base URL",
+        (Language::English, "context_limit") => "Context limit (tokens)",
+        (Language::English, "context_limit_auto") => "Auto",
+        (Language::English, "context_limit_help") => {
+            "Approximate token limit. Auto uses 8192 for GigaChat 4 and 8000 for other local OpenAI-compatible endpoints. With a shorter context, the agent continues automatically when it reaches the limit."
+        }
+        (Language::English, "agent_input_budget") => "Input budget (tokens)",
+        (Language::English, "agent_output_budget") => "Stage output (tokens)",
+        (Language::English, "agent_max_steps") => "Max tool steps",
+        (Language::English, "agent_continuations") => "Continuation limit",
         (Language::English, "effort") => "Reasoning effort (new session)",
         (Language::English, "kimi_thinking") => {
             "K3.1 Pro always uses thinking. Changing the model or effort starts a new session."
@@ -164,8 +174,55 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "agent_failed") => "AI action failed",
         (Language::English, "agent_command") => "AI command",
         (Language::English, "agent_output") => "AI output",
+        (Language::English, "agent_path") => "Path",
         (Language::English, "agent_denied") => "The user denied this action.",
         (Language::English, "agent_retrying") => "Transient connection issue; retrying",
+        (Language::English, "task_steps") => "Task steps",
+        (Language::Russian, "task_steps") => "Этапы задачи",
+        (Language::English, "task_continue") => "Continue",
+        (Language::Russian, "task_continue") => "Продолжить",
+        (Language::English, "task_resume") => "Resume task",
+        (Language::Russian, "task_resume") => "Возобновить задачу",
+        (Language::English, "task_answer") => "Send and resume",
+        (Language::Russian, "task_answer") => "Ответить и продолжить",
+        (Language::English, "task_files") => "Files changed",
+        (Language::Russian, "task_files") => "Изменённые файлы",
+        (Language::English, "task_checks") => "Checks",
+        (Language::Russian, "task_checks") => "Проверки",
+        (Language::English, "task_pending") => "Verify interrupted action",
+        (Language::Russian, "task_pending") => "Проверьте прерванное действие",
+        (Language::English, "task_next") => "Next step",
+        (Language::Russian, "task_next") => "Следующий шаг",
+        (Language::English, "task_plan") => "Plan",
+        (Language::Russian, "task_plan") => "План",
+        (Language::English, "task_context") => "Estimated input",
+        (Language::Russian, "task_context") => "Вход, примерно",
+        (Language::English, "task_memory") => "Progress",
+        (Language::Russian, "task_memory") => "Ход работы",
+        (Language::English, "task_goal") => "Original goal",
+        (Language::Russian, "task_goal") => "Исходная задача",
+        (Language::English, "task_provider") => {
+            "Select the original model and server with a context limit to resume."
+        }
+        (Language::Russian, "task_provider") => {
+            "Для продолжения выберите исходную модель и сервер с включённым лимитом контекста."
+        }
+        (Language::English, "task_limit") => {
+            "Step limit reached. Progress saved. Choose Continue to start the next batch."
+        }
+        (Language::Russian, "task_limit") => {
+            "Достигнут лимит шагов. Прогресс сохранён. Нажмите «Продолжить» для следующей серии."
+        }
+        (Language::English, "task_invalid_log") => "The requested log is outside this task.",
+        (Language::Russian, "task_invalid_log") => "Журнал не относится к этой задаче.",
+        (Language::English, "task_waiting") => "Task paused. Check the latest reply.",
+        (Language::Russian, "task_waiting") => "Задача приостановлена. Проверьте последний ответ.",
+        (Language::English, "task_no_progress") => {
+            "Repeated actions detected. Check the last result before continuing."
+        }
+        (Language::Russian, "task_no_progress") => {
+            "Обнаружен повтор действий. Проверьте последний результат перед продолжением."
+        }
         (Language::English, "agent_resuming") => "Continuing interrupted response",
         (Language::English, "agent_replayed") => {
             "The model kept repeating completed actions. Duplicates were skipped."
@@ -174,6 +231,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
             "Agent stopped unexpectedly. Check the latest changes before retrying."
         }
         (Language::English, "proposed_content") => "Proposed content (not written)",
+        (Language::English, "proposed_diff") => "Proposed diff (not written)",
         (Language::English, "streaming_preview") => "Streamed proposal in progress (not written)",
         (Language::English, "agent_preview_truncated") => {
             "Preview is bounded and truncated; the complete call is still subject to approval."
@@ -273,7 +331,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "new_session") => "Новая сессия",
         (Language::Russian, "clear_history_title") => "Удалить историю чата проекта?",
         (Language::Russian, "clear_history_confirmation") => {
-            "Чат и черновик этого проекта будут удалены безвозвратно. Восстановить сообщения будет невозможно."
+            "Чат, черновик, прогресс задачи и журналы команд этого проекта будут удалены безвозвратно."
         }
         (Language::Russian, "keep_chat") => "Оставить чат",
         (Language::Russian, "delete_history") => "Удалить историю",
@@ -286,6 +344,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "context_summary_too_large") => {
             "Переписка слишком велика для суммирования без пропуска сообщений"
         }
+        (Language::Russian, "compacting_context") => "Сжимаю контекст до {window} токенов...",
         (Language::Russian, "ready") => "Готово",
         (Language::Russian, "thinking") => "Думаю...",
         (Language::Russian, "no_response") => "Ответ не получен.",
@@ -305,6 +364,15 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "model") => "Модель",
         (Language::Russian, "model_id") => "Идентификатор модели",
         (Language::Russian, "base_url") => "Базовый URL",
+        (Language::Russian, "context_limit") => "Лимит контекста (токены)",
+        (Language::Russian, "context_limit_auto") => "Авто",
+        (Language::Russian, "context_limit_help") => {
+            "Примерный лимит в токенах. Авто — 8192 для GigaChat 4 и 8000 для других локальных OpenAI-совместимых адресов. При коротком контексте агент автоматически продолжает работу при достижении лимита."
+        }
+        (Language::Russian, "agent_input_budget") => "Бюджет входа (токены)",
+        (Language::Russian, "agent_output_budget") => "Ответ за этап (токены)",
+        (Language::Russian, "agent_max_steps") => "Макс. шагов инструментов",
+        (Language::Russian, "agent_continuations") => "Лимит продолжений",
         (Language::Russian, "effort") => "Глубина reasoning (новая сессия)",
         (Language::Russian, "kimi_thinking") => {
             "K3.1 Pro всегда использует thinking. Смена модели или глубины reasoning начинает новую сессию."
@@ -364,6 +432,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "agent_failed") => "Действие ИИ завершилось ошибкой",
         (Language::Russian, "agent_command") => "Команда ИИ",
         (Language::Russian, "agent_output") => "Вывод ИИ",
+        (Language::Russian, "agent_path") => "Путь",
         (Language::Russian, "agent_denied") => "Пользователь запретил это действие.",
         (Language::Russian, "agent_retrying") => "Временная ошибка соединения; повторная попытка",
         (Language::Russian, "agent_resuming") => "Продолжаю прерванный ответ",
@@ -374,6 +443,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
             "Агент неожиданно остановился. Проверьте последние изменения перед повтором."
         }
         (Language::Russian, "proposed_content") => "Предлагаемое содержимое (не записано)",
+        (Language::Russian, "proposed_diff") => "Предлагаемый diff (не записано)",
         (Language::Russian, "streaming_preview") => {
             "Потоковый предпросмотр создаётся (не записано)"
         }
@@ -509,6 +579,23 @@ mod tests {
             "agent_proposed",
             "agent_generating",
             "agent_resuming",
+            "task_steps",
+            "task_continue",
+            "task_resume",
+            "task_answer",
+            "task_files",
+            "task_checks",
+            "task_pending",
+            "task_next",
+            "task_plan",
+            "task_context",
+            "task_memory",
+            "task_goal",
+            "task_provider",
+            "task_limit",
+            "task_invalid_log",
+            "task_waiting",
+            "task_no_progress",
             "agent_replayed",
             "agent_disconnected",
             "agent_running",
@@ -516,10 +603,16 @@ mod tests {
             "agent_conflict",
             "agent_command",
             "agent_output",
+            "agent_path",
             "proposed_content",
+            "proposed_diff",
             "streaming_preview",
             "agent_write_refreshed",
             "agent_write_conflict",
+            "compacting_context",
+            "context_limit",
+            "context_limit_auto",
+            "context_limit_help",
         ] {
             assert_ne!(tr(Language::English, key), key);
             assert_ne!(tr(Language::Russian, key), key);
