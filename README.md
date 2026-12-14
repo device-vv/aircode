@@ -9,21 +9,21 @@
 
 ## English
 
-AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.4** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
+AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.5** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
 
 No Electron, embedded browser, CLI agent, or protocol-translating proxy is used. API keys stay in the operating system's credential store.
 
-### Download v0.3.4
+### Download v0.3.5
 
-Choose your archive on the [v0.3.4 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.4).
+Choose your archive on the [v0.3.5 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.5).
 
 - `aircode-windows-x86_64.zip` — extract and run `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — extract and run `./aircode` on a Linux x86_64 desktop with the same fontconfig, FreeType, Wayland, and X11 libraries used by CI.
 - `aircode-macos-arm64.tar.gz` — extract and run `./aircode` on Apple-silicon macOS.
 
-Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow builds and tests the Linux and macOS archives, but their graphical runtime has not been manually verified for 0.3.4.
+Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow builds and tests the Linux and macOS archives, but their graphical runtime has not been manually verified for 0.3.5.
 
-### Features in v0.3.4
+### Features in v0.3.5
 
 - Open a complete project folder with a lazy file tree and filesystem change watching.
 - Open, edit, and save UTF-8 files, with Unicode selection, Windows IME input, clipboard, undo/redo, and unsaved-change confirmation.
@@ -38,11 +38,11 @@ Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rus
 - English and Russian interfaces. English is the default; Russian-system users are offered a one-time language switch.
 - Streaming AI chat with collapsible reasoning, cancellation, message copying, and context menus for cut/copy/paste/select all.
 - Optional document or selection context, limited to 200 KB per request.
-- Project agent tools: list, read, search, write, create directories, move, delete, and run commands. Long turns retain the original user goal and system instructions while bounding complete tool exchanges, so omitted context is explicitly marked without orphaning tool results.
+- The project agent can list, read, search, write and edit files, create directories, move or delete files, and run commands. Long turns retain the original user goal and system instructions while bounding complete tool exchanges, so omitted context is explicitly marked without orphaning tool results.
 - Agent commands now default to a 120-second timeout (bounded to 1–600 seconds), drain and cap output, stop the process tree on cancellation/timeout, use normalized Windows paths, and run without console windows. Commands are still never executed until the active permission mode permits them.
 - The project tree and editor show the current AI file, highlighted parent folders, a compact **AI** badge, and completed-write markers without stealing focus. Proposed write content is shown only after the complete tool call and is clearly labelled as not written.
 - Successful agent writes refresh clean open tabs, including inactive tabs. Dirty user buffers are preserved and reported as conflicts instead of being replaced.
-- Interactive chat can make up to two extra requests per response after a temporary failure, interruption, output limit, empty reply, or incomplete tool call. Your provider may charge for them. Partial text stays visible. Incomplete tool batches are discarded and the usual permissions apply to fresh calls. Stop cancels pending retries.
+- By default, chat can make up to two extra requests after an interruption. Profiles with a context limit support [longer automatic continuations and resumable tasks](#small-local-models). Extra requests may incur charges. Partial text stays visible, incomplete tool batches are discarded, and **Stop** cancels pending retries.
 - The agent can read UTF-8 files in pages of up to 30,000 bytes. Project search reports files skipped due to read errors, invalid UTF-8 or the 2 MiB per-file limit.
 - Three permission modes: **Ask every action**, **Ask important only**, and **Full access**. Approval includes bounded arguments, proposed write content, and a diff. An activity log records commands, tool calls, and bounded output.
 - Light and dark themes, native Kimi Code support, and custom OpenAI-compatible providers.
@@ -53,7 +53,7 @@ Not included yet: LSP, debugging/DAP, Git operations, signed installers, and an 
 
 - **Ask every action** requires approval for every tool, including read-only operations.
 - **Ask important only** allows list/read/search but asks before writes, deletes, moves, directory creation, and commands.
-- **Full access** executes all tools without confirmation. Use it only for a project and provider you trust.
+- **Full access** lets the agent act without confirmation. With a context limit enabled, commands, moves and deletes still require approval, as do writes after resuming. Use full access only for projects and providers you trust.
 
 File tools are restricted to the opened project. They reject parent-directory escapes and protected paths such as `.git`, `.env*`, `*.pem`, `*.key`, and credential files. Existing symlinks are not followed by listing and search.
 
@@ -103,7 +103,7 @@ Official references: [Kimi Code overview](https://www.kimi.com/code/docs/en/) an
 
 The integration uses native HTTP/SSE with an `AIRcode/<version>` User-Agent. Provider and tool-call contract tests use local mock servers. Live access depends on your account and key; a real paid provider account was not used for release validation.
 
-### Small local models in the development build
+### Small local models
 
 Open a project folder. In AI settings choose **OpenAI Compatible**, enter the server URL, model ID and key, then leave the context limit on **Auto**. AIRcode assumes 8,192 tokens for `gigachat4` and 8,000 for other loopback or private IP endpoints. Choose a window explicitly for other servers. **Off** disables this mode. Save separate profiles for models with different limits.
 
@@ -202,21 +202,21 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ## Русский
 
-AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.4** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
+AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.5** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
 
 Без Electron, встроенного браузера, CLI-агентов и прокси для преобразования протоколов. API-ключи хранятся в системном хранилище ОС.
 
-### Скачать v0.3.4
+### Скачать v0.3.5
 
-Выберите архив для своей системы на [странице релиза v0.3.4](https://github.com/device-vv/aircode/releases/tag/v0.3.4).
+Выберите архив для своей системы на [странице релиза v0.3.5](https://github.com/device-vv/aircode/releases/tag/v0.3.5).
 
 - `aircode-windows-x86_64.zip` — распакуйте и запустите `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — распакуйте и запустите `./aircode` в Linux x86_64 с библиотеками fontconfig, FreeType, Wayland и X11, которые использует CI.
 - `aircode-macos-arm64.tar.gz` — распакуйте и запустите `./aircode` на macOS с Apple Silicon.
 
-Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Linux- и macOS-архивы собираются и тестируются в CI, но графический запуск этих сборок вручную для 0.3.4 не проверялся.
+Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Linux- и macOS-архивы собираются и тестируются в CI, но графический запуск этих сборок вручную для 0.3.5 не проверялся.
 
-### Возможности v0.3.4
+### Возможности v0.3.5
 
 - Открытие всей папки проекта, ленивое дерево файлов и отслеживание изменений на диске.
 - Открытие, редактирование и сохранение UTF-8 файлов, Unicode-выделение, Windows IME, буфер обмена, undo/redo и подтверждение при потере изменений.
@@ -231,11 +231,11 @@ AIRcode объединяет нативный GPUI-редактор, дерев�
 - Английский и русский интерфейсы. По умолчанию английский; при русской системе предлагается однократное переключение.
 - Потоковый чат, сворачиваемые рассуждения, остановка, копирование сообщений и контекстное меню вырезания/копирования/вставки/выделения.
 - Контекст документа или выделения по выбору пользователя, до 200 КБ на запрос.
-- Инструменты агента: список, чтение, поиск, запись, создание папок, перемещение, удаление и команды. В длинных сессиях сохраняются исходная цель пользователя и системные инструкции, а полные обмены инструментов ограничиваются без «осиротевших» результатов; пропуск контекста явно помечается.
+- Агент может просматривать проект, искать, читать, записывать и точечно редактировать файлы, создавать папки, перемещать и удалять файлы, выполнять команды. В длинных сессиях сохраняются исходная цель пользователя и системные инструкции, а полные обмены инструментов ограничиваются без «осиротевших» результатов; пропуск контекста явно помечается.
 - Команды агента по умолчанию имеют тайм-аут 120 секунд (1–600 секунд), ограниченный буфер вывода, остановку дерева процессов при отмене/тайм-ауте, нормализованные пути Windows и запуск без консольных окон. Команда не выполняется, пока этого не разрешит режим доступа.
 - Дерево проекта и редактор показывают текущий файл ИИ, подсвеченные родительские папки, компактный бейдж **ИИ** и отметки завершённой записи, не забирая фокус. Предлагаемое содержимое показывается только после полного вызова и явно помечается как незаписанное.
 - После успешной записи агента чистые открытые вкладки, включая неактивные, перезагружаются. Несохранённые буферы не перезаписываются и отображаются как конфликт.
-- При временной ошибке, обрыве связи, достижении лимита вывода, пустом ответе или неполном вызове инструмента чат может отправить до двух дополнительных запросов на один ответ. Провайдер может брать за них плату. Полученный текст остаётся в чате. Неполная группа действий отбрасывается, новые действия проходят обычную проверку разрешений. Кнопка остановки отменяет и ожидающие повторы.
+- По умолчанию после обрыва чат может отправить до двух дополнительных запросов. В профилях с лимитом контекста доступны [длинные серии продолжений и возобновление задач](#небольшие-локальные-модели). Провайдер может брать за них плату. Полученный текст остаётся в чате, незавершённые группы действий отбрасываются. Кнопка остановки отменяет ожидающие повторы.
 - Агент читает файлы UTF-8 частями до 30 000 байт. Поиск сообщает о файлах, которые пропущены из-за ошибки чтения, некорректной кодировки или размера свыше 2 МиБ.
 - Три режима: **Спрашивать каждое действие**, **Спрашивать только важное**, **Полный доступ**. Перед записью показываются ограниченные аргументы, предлагаемое содержимое и diff. Журнал содержит команды, вызовы и ограниченный вывод.
 - Светлая и тёмная темы, нативный Kimi Code и пользовательские OpenAI-совместимые провайдеры.
@@ -246,7 +246,7 @@ AIRcode объединяет нативный GPUI-редактор, дерев�
 
 - **Спрашивать каждое действие** требует подтверждения всех инструментов, включая чтение.
 - **Спрашивать только важное** разрешает список/чтение/поиск, но спрашивает перед записью, удалением, перемещением, созданием папок и командами.
-- **Полный доступ** выполняет всё без подтверждения. Используйте его только для доверенных проекта и провайдера.
+- **Полный доступ** позволяет агенту действовать без подтверждения. При включённом лимите контекста команды, перемещение и удаление требуют подтверждения, а после возобновления задачи подтверждать нужно и запись. Используйте полный доступ только для доверенных проектов и провайдеров.
 
 Файловые инструменты ограничены открытым проектом и запрещают выход через `..`, а также `.git`, `.env*`, `*.pem`, `*.key` и credential-файлы. Список и поиск не переходят по существующим символическим ссылкам.
 
@@ -296,7 +296,7 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 Используется нативный HTTP/SSE и `AIRcode/<version>` User-Agent. Контрактные тесты работают с локальными mock-серверами. Доступ зависит от аккаунта и ключа; реальный платный аккаунт для проверки релиза не использовался.
 
-### Небольшие локальные модели в сборке из исходников
+### Небольшие локальные модели
 
 Откройте папку проекта. В настройках ИИ выберите **OpenAI Compatible**, укажите адрес сервера, модель и ключ. Оставьте **Лимит контекста → Авто**. Для `gigachat4` AIRcode предполагает окно 8 192 токена, для остальных моделей на localhost и частных IP-адресах — 8 000. На других серверах размер окна можно задать вручную. «Выкл.» отключает этот режим. Для разных моделей сохраните отдельные профили.
 
