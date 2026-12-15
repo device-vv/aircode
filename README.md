@@ -105,7 +105,7 @@ The integration uses native HTTP/SSE with an `AIRcode/<version>` User-Agent. Pro
 
 ### Small local models
 
-Open a project folder. In AI settings choose **OpenAI Compatible**, enter the server URL, model ID and key, then leave the context limit on **Auto**. AIRcode assumes 8,192 tokens for `gigachat4` and 8,000 for other loopback or private IP endpoints. Choose a window explicitly for other servers. **Off** disables this mode. Save separate profiles for models with different limits.
+Open a project folder. In AI settings choose **OpenAI Compatible**, enter the server URL, model ID and key, then leave the context limit on **Auto**. At the first chat request AIRcode asks the same server for `/models` with a two-second timeout. The lookup sends no project files or chat. AIRcode uses the matching model’s context metadata, falling back to 8,192 tokens for `gigachat4` and unknown remote models or 8,000 for other local models. It can reduce the budget on a context overflow and remember the correction in memory for 15 minutes. The task panel shows the source of the limit. A manual limit or **Off** skips discovery.
 
 The default 8K profile budgets approximately 4,800 input tokens including tool definitions and 1,800 output tokens. It allows up to 12 continuations per reply and 64 tool steps per run. Click a limit to cycle presets. The arrow shows the effective value when a selection exceeds the available budget. Input counts are estimates. Compaction runs locally, preserving visible chat. Additional requests may incur charges.
 
@@ -113,7 +113,15 @@ If the model uses its entire reply for reasoning, **Auto** can shift part of the
 
 Expand **Task steps** to inspect progress. Stop pauses the task. Reopen the folder with the same model and endpoint and click **Resume task**. If the agent marked a question as blocked, type the answer and click **Send and resume**. A new task replaces the last checkpoint. The checkpoint covers one active assignment. The rest of the queue is not restored. Repeated actions, stalled generation and exhausted limits pause the run.
 
-Commands, moves and deletes require confirmation even with full access in this mode. Resumed writes also require approval. Command output is stored under the application history directory, up to 16 MiB per stream per command. The model can request pages from the current task's logs. Clear project history to remove the chat, draft, checkpoint and logs.
+Outside **Auto run**, commands, moves and deletes require confirmation even with full access in this mode. Resumed writes also require approval. Command output is stored under the application history directory, up to 16 MiB per stream per command. The model can request pages from the current task's logs. Clear project history to remove the chat, draft, checkpoint and logs.
+
+### Auto run
+
+Open a trusted project and choose **Auto run → Trust and enable** below the chat input. This temporarily overrides the regular permission setting for project tasks, including agents in the queue. It resets when you switch projects or restart AIRcode. Press **Stop** to pause a task or click **Auto run ✓** to turn it off.
+
+The agent can read and edit project files, create directories and run [specific checks](crates/aircode-agent/src/project_checks.rs) such as `cargo test` or `python -m pytest`. **Build scripts, plugins and tests can execute code with your account’s permissions.** Use this only with projects and providers you trust. Other commands, moves, deletions and edits to unsaved tabs require confirmation.
+
+AIRcode posts local progress updates and shows elapsed time on long calls. It asks the model to continue after a premature summary and to verify edits before reporting completion. Progress updates cost no extra model requests. Agent turns can incur charges. The default safety limit is 512 tool actions per run, with any manually selected limit taking precedence. Repetition, missing progress, a question for the user or a persistent error can pause the task. Completion depends on the model and the available checks.
 
 ### Agent queues and chat export
 
@@ -298,7 +306,7 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 ### Небольшие локальные модели
 
-Откройте папку проекта. В настройках ИИ выберите **OpenAI Compatible**, укажите адрес сервера, модель и ключ. Оставьте **Лимит контекста → Авто**. Для `gigachat4` AIRcode предполагает окно 8 192 токена, для остальных моделей на localhost и частных IP-адресах — 8 000. На других серверах размер окна можно задать вручную. «Выкл.» отключает этот режим. Для разных моделей сохраните отдельные профили.
+Откройте папку проекта. В настройках ИИ выберите **OpenAI Compatible**, укажите адрес сервера, модель и ключ. Оставьте **Лимит контекста → Авто**. При первом обращении в чате AIRcode запрашивает список моделей через `/models` у того же сервера и ждёт до двух секунд. Запрос списка не содержит переписку и файлы проекта. Если сервер не сообщил размер окна выбранной модели, AIRcode берёт 8 192 токена для `gigachat4` и неизвестных удалённых моделей или 8 000 для других локальных моделей. При переполнении редактор может уменьшить бюджет и запоминает поправку на 15 минут в памяти приложения. Источник лимита виден в карточке задачи. Вручную заданное окно и «Выкл.» отключают запрос списка моделей.
 
 При окне 8K на запрос отводится примерно 4 800 токенов вместе с описаниями инструментов, на ответ — 1 800. По умолчанию доступно до 12 автоматических продолжений одного ответа и 64 действий за запуск. Нажатие на строку лимита переключает варианты. Если выбранные значения не помещаются в окно, после стрелки виден фактический лимит. Оценка входа приблизительная. AIRcode сжимает контекст локально и сохраняет видимый чат. Дополнительные обращения к платному API могут расходовать баланс.
 
@@ -306,7 +314,15 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 Разверните **Этапы задачи**, чтобы посмотреть план и результаты. Остановка ставит работу на паузу. После перезапуска откройте ту же папку, выберите исходную модель и сервер, нажмите **Возобновить задачу**. Если агент отметил, что ждёт решения, введите ответ и нажмите **Ответить и продолжить**. Новая задача заменяет предыдущую контрольную точку. Сохраняется одно текущее поручение в проекте. Оставшаяся очередь агентов после перезапуска не восстанавливается. При повторах, отсутствии прогресса или исчерпании лимита агент остановится.
 
-В этом режиме команды, перемещение и удаление требуют подтверждения даже с полным доступом. После возобновления подтверждайте также запись файлов. Вывод команд хранится в каталоге истории приложения, до 16 МиБ отдельно для stdout и stderr каждой команды. Агент может запрашивать фрагменты журналов текущей задачи. Очистка истории проекта удаляет чат, черновик, контрольную точку и журналы.
+При выключенном автономном режиме команды, перемещение и удаление требуют подтверждения даже с полным доступом при включённом лимите контекста. После возобновления подтверждайте также запись файлов. Вывод команд хранится в каталоге истории приложения, до 16 МиБ отдельно для stdout и stderr каждой команды. Агент может запрашивать фрагменты журналов текущей задачи. Очистка истории проекта удаляет чат, черновик, контрольную точку и журналы.
+
+### Автономная работа
+
+Откройте доверенный проект и под полем ввода чата нажмите **Автономно → Включить**. На время работы с этим проектом режим заменяет обычные разрешения для всех заданий, включая очередь агентов. При смене проекта или перезапуске редактора он выключается. Кнопка **Остановить** ставит задачу на паузу. Нажатие **Автономно ✓** отключает режим.
+
+Агент сам читает и меняет файлы проекта, создаёт папки и запускает [типовые проверки](crates/aircode-agent/src/project_checks.rs), например `cargo test` или `python -m pytest`. **Сборка, плагины и тесты могут выполнять код с правами вашей учётной записи.** Включайте режим только для проектов и провайдеров, которым доверяете. Остальные команды, перемещение, удаление и правки открытых файлов с несохранёнными изменениями требуют подтверждения.
+
+AIRcode пишет в чат короткие отчёты и показывает длительность долгих операций. Если модель остановилась на промежуточном сообщении, редактор просит продолжить работу и проверить изменения. Локальные отчёты не расходуют токены. Сами запросы к модели могут быть платными. По умолчанию за один запуск доступно до 512 действий. Вручную заданный лимит имеет приоритет. При повторах, отсутствии прогресса, вопросе к пользователю или устойчивой ошибке задача может перейти на паузу. Полнота результата зависит от модели и доступных проверок.
 
 ### Очереди агентов и экспорт чата
 

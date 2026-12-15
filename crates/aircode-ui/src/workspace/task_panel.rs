@@ -85,7 +85,7 @@ fn task_list(
 
 impl Workspace {
     pub(super) fn task_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_steps = self.current_config.agent_limits().max_steps;
+        let max_steps = self.step_limit();
         let context_usage = self.context_usage;
         let task_expanded = self.task_expanded;
         let resume_label = if self
@@ -185,9 +185,18 @@ impl Workspace {
                                                 div()
                                                     .flex_1()
                                                     .min_w(px(0.0))
-                                                    .truncate()
+                                                    .whitespace_normal()
                                                     .text_color(theme.faint)
-                                                    .child(self.tr("task_context")),
+                                                    .child(self.window_source.map_or_else(
+                                                        || self.tr("task_context").to_owned(),
+                                                        |source| {
+                                                            format!(
+                                                                "{} · {}",
+                                                                self.tr("task_context"),
+                                                                self.window_label(source)
+                                                            )
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 div()

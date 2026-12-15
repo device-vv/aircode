@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 const LOCAL_AUTO_CONTEXT_WINDOW: usize = 8_000;
 const GIGACHAT_CONTEXT_WINDOW: usize = 8_192;
 const DISABLED_CONTEXT_WINDOW: u32 = u32::MAX;
-const MIN_AGENT_CONTEXT_WINDOW: usize = 4_000;
+const MIN_AGENT_CONTEXT_WINDOW: usize = 1_024;
 const MAX_AGENT_CONTEXT_WINDOW: usize = 1_048_576;
 const DEFAULT_AGENT_CONTEXT_WINDOW: usize = 8_192;
 const DEFAULT_AGENT_INPUT_TOKENS: usize = 4_800;
@@ -204,11 +204,24 @@ impl ProviderConfig {
         }
     }
 
+    pub fn uses_auto_window(&self) -> bool {
+        self.kind == ProviderKind::OpenAiCompatible && self.context_window_tokens == 0
+    }
+
+    /// Conservative starting budget until the server reports its loaded context.
+    pub fn agent_window(&self) -> Option<usize> {
+        self.effective_context_window().or_else(|| {
+            self.uses_auto_window()
+                .then_some(DEFAULT_AGENT_CONTEXT_WINDOW)
+        })
+    }
+
     pub fn agent_limits(&self) -> AgentLimits {
-        let window = self
-            .effective_context_window()
-            .unwrap_or(DEFAULT_AGENT_CONTEXT_WINDOW)
-            .clamp(MIN_AGENT_CONTEXT_WINDOW, MAX_AGENT_CONTEXT_WINDOW);
+        self.agent_limits_for_window(self.agent_window().unwrap_or(DEFAULT_AGENT_CONTEXT_WINDOW))
+    }
+
+    pub fn agent_limits_for_window(&self, window: usize) -> AgentLimits {
+        let window = window.clamp(MIN_AGENT_CONTEXT_WINDOW, MAX_AGENT_CONTEXT_WINDOW);
         // Treat the 8000-token local default as the same 8k class as GigaChat's 8192.
         let scaling_window = if window == LOCAL_AUTO_CONTEXT_WINDOW {
             GIGACHAT_CONTEXT_WINDOW
@@ -216,7 +229,8 @@ impl ProviderConfig {
             window
         };
         let default_input = scaled_agent_default(DEFAULT_AGENT_INPUT_TOKENS, scaling_window);
-        let default_output = scaled_agent_default(DEFAULT_AGENT_OUTPUT_TOKENS, scaling_window);
+        let default_output =
+            scaled_agent_default(DEFAULT_AGENT_OUTPUT_TOKENS, scaling_window).min(8192);
         let reserve = (window / 6).max(256);
         let available = window.saturating_sub(reserve);
 
@@ -273,6 +287,8 @@ impl ProviderConfig {
             }
         }
 
+        // A large context does not imply a higher tolerance for retries.
+        let scaling_window = scaling_window.min(DEFAULT_AGENT_CONTEXT_WINDOW);
         let default_steps =
             scaled_agent_default(DEFAULT_AGENT_MAX_STEPS, scaling_window).clamp(1, MAX_AGENT_STEPS);
         let default_continuations =

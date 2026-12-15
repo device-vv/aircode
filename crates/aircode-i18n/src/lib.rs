@@ -111,7 +111,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "context_limit") => "Context limit (tokens)",
         (Language::English, "context_limit_auto") => "Auto",
         (Language::English, "context_limit_help") => {
-            "Approximate token limit. Auto uses 8192 for GigaChat 4 and 8000 for other local OpenAI-compatible endpoints. With a shorter context, the agent continues automatically when it reaches the limit."
+            "Auto asks the server for the model’s context limit on the first chat request. If unavailable, it starts near 8,000 tokens and adjusts after context errors."
         }
         (Language::English, "agent_input_budget") => "Input budget (tokens)",
         (Language::English, "agent_output_budget") => "Stage output (tokens)",
@@ -195,6 +195,30 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "task_next") => "Следующий шаг",
         (Language::English, "task_plan") => "Plan",
         (Language::Russian, "task_plan") => "План",
+        (Language::English, "auto_run") => "Auto run",
+        (Language::Russian, "auto_run") => "Автономно",
+        (Language::English, "auto_allow") => "Trust and enable",
+        (Language::Russian, "auto_allow") => "Включить",
+        (Language::English, "auto_active") => "Auto run ✓",
+        (Language::Russian, "auto_active") => "Автономно ✓",
+        (Language::English, "auto_warning") => {
+            "Only for trusted projects and providers. The agent can edit files and run checks with your permissions until you switch projects or close the app. Requests may incur charges."
+        }
+        (Language::Russian, "auto_warning") => {
+            "Только для доверенного проекта и провайдера. Агент сам меняет файлы и запускает проверки с вашими правами до смены проекта или закрытия приложения. Запросы могут быть платными."
+        }
+        (Language::English, "auto_tool") => "Running tool · {} s",
+        (Language::Russian, "auto_tool") => "Выполняю действие · {} с",
+        (Language::English, "auto_model") => "Model response · {} s",
+        (Language::Russian, "auto_model") => "Ответ модели · {} с",
+        (Language::English, "window_manual") => "Manual",
+        (Language::Russian, "window_manual") => "Вручную",
+        (Language::English, "window_server") => "Server",
+        (Language::Russian, "window_server") => "Сервер",
+        (Language::English, "window_estimate") => "Estimate",
+        (Language::Russian, "window_estimate") => "Оценка",
+        (Language::English, "window_adjusted") => "Adjusted",
+        (Language::Russian, "window_adjusted") => "Уточнено",
         (Language::English, "task_context") => "Estimated input",
         (Language::Russian, "task_context") => "Вход, примерно",
         (Language::English, "task_memory") => "Progress",
@@ -202,10 +226,10 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "task_goal") => "Original goal",
         (Language::Russian, "task_goal") => "Исходная задача",
         (Language::English, "task_provider") => {
-            "Select the original model and server with a context limit to resume."
+            "Choose the original model and server, then enable a context limit or Auto run."
         }
         (Language::Russian, "task_provider") => {
-            "Для продолжения выберите исходную модель и сервер с включённым лимитом контекста."
+            "Выберите исходную модель и сервер, затем включите лимит контекста или режим «Автономно»."
         }
         (Language::English, "task_limit") => {
             "Step limit reached. Progress saved. Choose Continue to start the next batch."
@@ -217,6 +241,12 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "task_invalid_log") => "Журнал не относится к этой задаче.",
         (Language::English, "task_waiting") => "Task paused. Check the latest reply.",
         (Language::Russian, "task_waiting") => "Задача приостановлена. Проверьте последний ответ.",
+        (Language::English, "task_unverified") => {
+            "Paused. Some changes remain unchecked or a command failed."
+        }
+        (Language::Russian, "task_unverified") => {
+            "Пауза. Остались непроверенные изменения или команда завершилась ошибкой."
+        }
         (Language::English, "task_no_progress") => {
             "Repeated actions detected. Check the last result before continuing."
         }
@@ -367,7 +397,7 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "context_limit") => "Лимит контекста (токены)",
         (Language::Russian, "context_limit_auto") => "Авто",
         (Language::Russian, "context_limit_help") => {
-            "Примерный лимит в токенах. Авто — 8192 для GigaChat 4 и 8000 для других локальных OpenAI-совместимых адресов. При коротком контексте агент автоматически продолжает работу при достижении лимита."
+            "При первом запросе в чате «Авто» узнаёт лимит модели у сервера. Если данных нет, начинает примерно с 8 000 токенов и уточняет лимит при переполнении."
         }
         (Language::Russian, "agent_input_budget") => "Бюджет входа (токены)",
         (Language::Russian, "agent_output_budget") => "Ответ за этап (токены)",
@@ -589,12 +619,23 @@ mod tests {
             "task_next",
             "task_plan",
             "task_context",
+            "auto_run",
+            "auto_allow",
+            "auto_active",
+            "auto_warning",
+            "auto_tool",
+            "auto_model",
+            "window_manual",
+            "window_server",
+            "window_estimate",
+            "window_adjusted",
             "task_memory",
             "task_goal",
             "task_provider",
             "task_limit",
             "task_invalid_log",
             "task_waiting",
+            "task_unverified",
             "task_no_progress",
             "agent_replayed",
             "agent_disconnected",

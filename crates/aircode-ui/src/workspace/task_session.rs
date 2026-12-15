@@ -29,6 +29,7 @@ impl Workspace {
     }
 
     pub(super) fn reset_task(&mut self) {
+        self.window_source = None;
         self.task_key = None;
         self.task = None;
         self.task_active = false;
@@ -79,7 +80,11 @@ impl Workspace {
 
     pub(super) fn start_project_task(&mut self, goal: &str, cx: &mut Context<Self>) -> bool {
         self.context_usage = None;
-        if self.project.is_none() || self.current_config.effective_context_window().is_none() {
+        self.window_source = None;
+        self.autonomy.begin(false);
+        if self.project.is_none()
+            || (self.current_config.agent_window().is_none() && !self.autonomy.enabled)
+        {
             if self.task.as_ref().is_some_and(|t| !t.paused) {
                 self.reset_task();
             }
@@ -116,6 +121,7 @@ impl Workspace {
         if !self.task_active {
             return;
         }
+        self.flush_progress();
         self.task_active = false;
         if let Some(task) = &mut self.task {
             task.paused = true;
@@ -129,6 +135,7 @@ impl Workspace {
         if !self.task_active {
             return;
         }
+        self.flush_progress();
         self.task_active = false;
         if let (Some(store), Some(history)) = (&self.history_store, &self.history)
             && let Err(error) = store.clear_checkpoint(history.project())
@@ -146,7 +153,7 @@ impl Workspace {
         let Some(checkpoint) = self.task.as_ref().filter(|t| t.paused) else {
             return;
         };
-        if config.effective_context_window().is_none()
+        if (config.agent_window().is_none() && !self.autonomy.enabled)
             || provider_id(&config) != checkpoint.provider_hash
         {
             self.status = self.tr("task_provider").into();
@@ -169,6 +176,18 @@ impl Workspace {
             return;
         };
         self.task_start_steps = checkpoint.steps;
+        self.context_usage = None;
+        self.window_source = None;
+        self.autonomy.begin(
+            checkpoint
+                .pending
+                .as_deref()
+                .is_some_and(task::is_risky_pending),
+        );
+        if self.autonomy.enabled && checkpoint.next_step.eq_ignore_ascii_case("DONE") {
+            // A paused turn has no verified final result, even if a model claimed DONE.
+            checkpoint.next_step.clear();
+        }
         // The user can type an answer to a blocking question, then click
         // Resume. Sending a new standalone request still starts a fresh task.
         let draft = self.chat_input.read(cx).text().trim().to_owned();
@@ -297,12 +316,23 @@ impl Workspace {
             }
         );
         policy.push_str(" Use one small tool call per step. Prefer edit_file over rewriting files. Re-read changed files to verify. Report next_step DONE when finished or BLOCKED for user input, then give your final reply.");
+        if self.auto_running() {
+            policy.push_str(" Keep working without asking to continue. Give brief milestone updates in the user's language. Verify changes before DONE. Prefer direct checks like cargo test, python -m pytest, go test ./... or dart analyze without shell operators. If verification fails, fix and retry or report BLOCKED.");
+            if !self.autonomy.failed_commands.is_empty() {
+                policy.push_str(
+                    " A command failed. Resolve the failure and rerun the check before DONE.",
+                );
+            }
+            if !self.autonomy.unverified.is_empty() {
+                policy.push_str(" Re-read all modified files or run a project check before DONE.");
+            }
+        }
         if self.task_nudged {
-            policy.push_str(" You ended the last reply without a completion marker. Check the original requirements against actual tool results. Continue unfinished work now. If a decision is required, report BLOCKED and ask a concrete question. If complete, report DONE and summarize once.");
+            policy.push_str(" Completion is unconfirmed. Check the original requirements against actual tool results. Continue unfinished work now. If a decision is required, report BLOCKED and ask a concrete question. If complete, report DONE and summarize once.");
         }
         messages.insert(0, ChatMessage::system(policy));
         if task.steps > 0 {
-            let bytes = (self.current_config.agent_limits().input_tokens / 4).clamp(320, 2000);
+            let bytes = (self.current_limits().input_tokens / 4).clamp(320, 2000);
             let context = task::memory(task, bytes);
             if let Some(i) = messages.iter().rposition(|m| m.role == MessageRole::User) {
                 messages.insert(
@@ -337,13 +367,14 @@ impl Workspace {
             .filter(|(hash, _)| *hash == fingerprint)
             .map_or(1, |(_, count)| count.saturating_add(1));
         self.task_repeat = Some((fingerprint, repeats));
-        let reason = if task.steps.saturating_sub(self.task_start_steps)
-            >= self.current_config.agent_limits().max_steps
-        {
+        let reason = if task.steps.saturating_sub(self.task_start_steps) >= self.step_limit() {
             "task_limit"
         } else if task::already_seen(task, call) {
             "agent_replayed"
         } else if repeats >= 3
+            || (self.auto_running()
+                && call.name == "report_progress"
+                && self.autonomy.reports_in_row >= 3)
             || (repeats >= 2
                 && matches!(
                     call.name.as_str(),
@@ -390,6 +421,7 @@ impl Workspace {
             return true;
         };
         task::after_tool(task, call, result);
+        let step = task.steps;
         if call.name == "run_command"
             || (!result.starts_with("Tool error:")
                 && matches!(
@@ -410,6 +442,7 @@ impl Workspace {
                 check.push_str(&format!(" log id {id}"));
             }
         }
+        self.record_auto_action(call, result, step);
         if let Err(e) = self.persist_checkpoint() {
             self.fail_turn(format!("{}: {e}", self.tr("history_save_failed")), cx);
             return false;
@@ -422,21 +455,29 @@ impl Workspace {
             return false;
         };
         let next = task.next_step.trim();
-        if next.eq_ignore_ascii_case("DONE")
-            || (next.is_empty() && (task.steps == 0 || self.task_nudged))
+        let auto = self.auto_running();
+        let verified = !auto
+            || (self.autonomy.failed_commands.is_empty() && self.autonomy.unverified.is_empty());
+        if (next.eq_ignore_ascii_case("DONE") && verified)
+            || (!auto && next.is_empty() && (task.steps == 0 || self.task_nudged))
         {
             return false;
         }
-        if task.steps.saturating_sub(self.task_start_steps)
-            >= self.current_config.agent_limits().max_steps
-        {
+        if task.steps.saturating_sub(self.task_start_steps) >= self.step_limit() {
             self.cancel_turn(cx);
             self.status = self.tr("task_limit").into();
             return true;
         }
-        if next.eq_ignore_ascii_case("BLOCKED") || self.task_nudged {
+        let blocked = next.eq_ignore_ascii_case("BLOCKED");
+        if blocked || self.task_nudged {
             self.cancel_turn(cx);
-            self.status = self.tr("task_waiting").into();
+            self.status = self
+                .tr(if !verified && !blocked {
+                    "task_unverified"
+                } else {
+                    "task_waiting"
+                })
+                .into();
             return true;
         }
         self.task_nudged = true;
@@ -472,12 +513,17 @@ mod tests {
             ws.open_project_path(project_root, cx);
             ws.current_config = ProviderConfig::new(ProviderKind::OpenAiCompatible);
             ws.current_config.model = "gigachat4".into();
+            ws.current_config.context_window_tokens = 8192;
             test(ws, cx);
         });
         std::fs::remove_dir_all(&root).ok();
     }
 
     fn serve(listener: &TcpListener, response: &str) -> serde_json::Value {
+        serve_response(listener, response, false)
+    }
+
+    fn serve_response(listener: &TcpListener, response: &str, metadata: bool) -> serde_json::Value {
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
@@ -501,6 +547,12 @@ mod tests {
                 continue;
             };
             let head = String::from_utf8_lossy(&bytes[..split]).to_ascii_lowercase();
+            if metadata {
+                assert!(head.starts_with("get /v1/models "));
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+                return serde_json::Value::Null;
+            }
+            assert!(head.starts_with("post "));
             let len: usize = head
                 .lines()
                 .find_map(|s| s.strip_prefix("content-length: "))
@@ -525,6 +577,17 @@ mod tests {
     fn small_window_long_agent_run_edits_reads_verifies_and_finishes(
         cx: &mut gpui::TestAppContext,
     ) {
+        run_long_agent(cx, 8192);
+    }
+
+    #[gpui::test]
+    fn auto_run_discovers_4k_context_and_keeps_working_after_64_steps(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        run_long_agent(cx, 4096);
+    }
+
+    fn run_long_agent(cx: &mut gpui::TestAppContext, window: usize) {
         use serde_json::json;
         let root =
             std::env::temp_dir().join(format!("aircode-flow-{}", task::start("test").task_id));
@@ -533,13 +596,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
+            serve_response(
+                &listener,
+                &json!({"data":[{"id":"gigachat4","loaded_context_length":window}]}).to_string(),
+                true,
+            );
             let mut replies=vec![
                 tool_stream("plan","report_progress",json!({"plan":"Build and verify example","next_step":"Write example"})),
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Шаг 1. \"},\"finish_reason\":\"length\"}]}\n\n".into(),
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"bad.py\\\",\\\"content\\\":\\\"bad\\\"}\"}}]},\"finish_reason\":\"length\"}]}\n\n".into(),
                 tool_stream("create","write_file",json!({"path":"example.py","content":"print(0)\n"})),
             ];
-            for i in 0..24 {
+            // A text-only interim response should not terminate an autonomous task.
+            replies.push("data: {\"choices\":[{\"delta\":{\"content\":\"Продолжу проверку\"},\"finish_reason\":\"stop\"}]}\n\n".into());
+            for i in 0..34 {
                 replies.push(tool_stream(&format!("edit-{i}"),"edit_file",json!({
                     "path":"example.py", "old_text":format!("print({i})"), "new_text":format!("print({})",i+1)
                 })));
@@ -552,7 +622,7 @@ mod tests {
             replies.push(tool_stream(
                 "done",
                 "report_progress",
-                json!({"completed":"Verified print(24)","next_step":"DONE"}),
+                json!({"completed":"Verified print(34)","next_step":"DONE"}),
             ));
             replies.push("data: {\"choices\":[{\"delta\":{\"content\":\"Проверено\"},\"finish_reason\":\"stop\"}]}\n\n".into());
             replies
@@ -564,11 +634,13 @@ mod tests {
         view.update(cx, |ws, cx| {
             ws.history_store = Some(HistoryStore::new(root.join("history")));
             ws.open_project_path(project.clone(), cx);
-            ws.permission = PermissionMode::FullAccess;
+            ws.permission = PermissionMode::AskEvery;
+            ws.autonomy.enabled = true;
             ws.current_config = ProviderConfig::new(ProviderKind::OpenAiCompatible);
             ws.current_config.base_url = url;
             ws.current_config.model = "gigachat4".into();
-            let goal = "Собери пример с числом 24";
+            assert_eq!(ws.current_config.context_window_tokens, 0);
+            let goal = "Собери пример с числом 34";
             assert!(ws.start_project_task(goal, cx));
             let messages = vec![
                 ChatMessage::system(PROJECT_CONTEXT_INSTRUCTIONS),
@@ -605,7 +677,28 @@ mod tests {
                 ws.status
             );
             let task = ws.task.as_ref().unwrap();
-            assert_eq!(task.steps, 51);
+            assert_eq!(task.steps, 71);
+            assert!(
+                ws.chat
+                    .iter()
+                    .any(|entry| entry.speaker == autonomy::PROGRESS_SPEAKER
+                        && entry.content.contains("Write example"))
+            );
+            assert_eq!(ws.window_source, Some(WindowSource::Server));
+            assert_eq!(ws.current_window(), Some(window));
+            assert!(ws.pending_tool.is_none());
+            assert!(
+                ws.chat
+                    .iter()
+                    .filter(|entry| entry.speaker == autonomy::PROGRESS_SPEAKER)
+                    .count()
+                    >= 4
+            );
+            assert!(
+                request_history(&ws.chat)
+                    .iter()
+                    .all(|m| !m.content.contains("example.py"))
+            );
             assert_eq!(task.files, ["example.py"]);
             assert!(!task.paused);
             assert!(
@@ -618,12 +711,12 @@ mod tests {
             );
         });
         let bodies = server.join().unwrap();
-        assert_eq!(bodies.len(), 54);
+        assert_eq!(bodies.len(), 75);
         for (i, request) in bodies.iter().enumerate() {
-            assert_eq!(request["max_tokens"], 1800);
+            assert_eq!(request["max_tokens"], window * 1800 / 8192);
             let messages = request["messages"].to_string();
             assert!(
-                messages.contains("Собери пример с числом 24"),
+                messages.contains("Собери пример с числом 34"),
                 "request {i}"
             );
             if i > 0 {
@@ -635,15 +728,18 @@ mod tests {
                     "stale original editor contents in request {i}"
                 );
             }
-            if i == 52 {
-                assert!(messages.contains("print(24)"), "missing last readback");
+            if i == 5 {
+                assert!(messages.contains("Continue unfinished work"));
+            }
+            if i == 73 {
+                assert!(messages.contains("print(34)"), "missing last readback");
             }
             assert!(!messages.contains("bad.py"));
         }
         assert!(!project.join("bad.py").exists());
         assert_eq!(
             std::fs::read_to_string(project.join("example.py")).unwrap(),
-            "print(24)\n"
+            "print(34)\n"
         );
         std::fs::remove_dir_all(&root).ok();
     }
@@ -654,6 +750,115 @@ mod tests {
             name: name.into(),
             arguments: r#"{"path":"src/main.rs"}"#.into(),
         }
+    }
+
+    #[gpui::test]
+    fn auto_run_is_project_scoped_respects_manual_limits_and_preserves_approval_boundaries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        test_project(cx, |ws, cx| {
+            ws.current_config = ProviderConfig::new(ProviderKind::DeepSeek);
+            ws.permission = PermissionMode::AskEvery;
+            assert!(!ws.autonomy.enabled);
+            ws.autonomy.enabled = true;
+            assert!(ws.start_project_task("Check the project", cx));
+            assert!(ws.auto_running());
+            let asks = |ws: &Workspace, name: &str, args: &str, cx: &App| {
+                let mut tool = call("test", name);
+                tool.arguments = args.into();
+                let action = AgentAction {
+                    name: name.into(),
+                    arguments: args.into(),
+                };
+                ws.needs_approval(&action, &tool, cx)
+            };
+            for name in [
+                "write_file",
+                "edit_file",
+                "create_directory",
+                "read_file",
+                "list_files",
+                "search_text",
+                "report_progress",
+            ] {
+                assert!(!asks(ws, name, r#"{"path":"file.rs"}"#, cx), "{name}");
+            }
+            assert!(!asks(ws, "run_command", r#"{"command":"cargo test"}"#, cx));
+            for args in [
+                r#"{"command":"cargo test && echo extra"}"#,
+                r#"{"command":"git push"}"#,
+                r#"{"command":"cargo test\n"}"#,
+                "{}",
+            ] {
+                assert!(asks(ws, "run_command", args, cx));
+            }
+            for name in ["delete_file", "move_file", "other_tool"] {
+                assert!(asks(ws, name, r#"{"path":"file.rs"}"#, cx));
+            }
+            assert!(asks(ws, "edit_file", r#"{"path":"../outside.rs"}"#, cx));
+            let root = ws.project.as_ref().unwrap().root().to_path_buf();
+            let file = root.join("file.rs");
+            std::fs::write(&file, "old").unwrap();
+            ws.document.update(cx, |view, cx| {
+                view.set_document(Document::open(file).unwrap(), cx);
+                view.document_mut().replace_range(0..0, "draft").unwrap();
+            });
+            assert!(asks(ws, "write_file", r#"{"path":"file.rs"}"#, cx));
+            ws.autonomy.review_pending = true;
+            assert!(asks(ws, "run_command", r#"{"command":"cargo test"}"#, cx));
+            assert!(asks(ws, "write_file", r#"{"path":"new.rs"}"#, cx));
+            ws.current_config.limits.max_steps = 1;
+            assert_eq!(ws.step_limit(), 1);
+            assert!(ws.claim_action(&call("1", "list_files"), cx));
+            assert!(ws.check_task_limits(&call("2", "read_file"), cx));
+            assert_eq!(ws.status, ws.tr("task_limit"));
+            let other = root.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            ws.open_project_path(other, cx);
+            assert!(!ws.autonomy.enabled && !ws.auto_running());
+            assert!(asks(ws, "read_file", r#"{"path":"new.rs"}"#, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn auto_run_blocks_unverified_done_and_repeated_status_only_loops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        test_project(cx, |ws, cx| {
+            ws.autonomy.enabled = true;
+            assert!(ws.start_project_task("Change and verify", cx));
+            let write = call("w", "edit_file");
+            assert!(ws.claim_action(&write, cx));
+            assert!(ws.record_action(&write, "Edited src/main.rs", cx));
+            ws.task.as_mut().unwrap().next_step = "DONE".into();
+            ws.task_nudged = true;
+            assert!(ws.check_next_step(cx));
+            assert!(ws.task.as_ref().unwrap().paused);
+            assert_eq!(ws.status, ws.tr("task_unverified"));
+            assert!(ws.start_project_task("Check project", cx));
+            let mut tests = call("test", "run_command");
+            tests.arguments = r#"{"command":"cargo test"}"#.into();
+            ws.record_auto_action(&tests, "Command failed (exit status: 1).", 1);
+            let mut different_check = call("build", "run_command");
+            different_check.arguments = r#"{"command":"cargo check"}"#.into();
+            ws.record_auto_action(&different_check, "Command succeeded (exit status: 0).", 2);
+            ws.task.as_mut().unwrap().next_step = "DONE".into();
+            ws.task_nudged = true;
+            assert!(ws.check_next_step(cx));
+            assert!(ws.task.as_ref().unwrap().paused);
+            assert_eq!(ws.status, ws.tr("task_unverified"));
+            assert!(ws.start_project_task("Avoid endless planning", cx));
+            for i in 0..3 {
+                let mut report = call(&format!("report-{i}"), "report_progress");
+                report.arguments =
+                    serde_json::json!({"next_step":format!("planning {i}")}).to_string();
+                assert!(!ws.check_task_limits(&report, cx));
+                assert!(ws.claim_action(&report, cx));
+                assert!(ws.record_action(&report, "saved", cx));
+            }
+            assert!(ws.check_task_limits(&call("four", "report_progress"), cx));
+            assert_eq!(ws.status, ws.tr("task_no_progress"));
+        });
     }
 
     #[gpui::test]

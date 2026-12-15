@@ -9,6 +9,7 @@ fn giga(loopback: ProviderConfig) -> ProviderConfig {
     ProviderConfig {
         base_url: loopback.base_url,
         model: "gigachat4".into(),
+        context_window_tokens: 8192,
         ..ProviderConfig::new(crate::ProviderKind::OpenAiCompatible)
     }
 }
@@ -36,6 +37,165 @@ fn http(status: &str, content_type: &str, body: &str) -> String {
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[tokio::test]
+async fn auto_discovery_does_not_forward_credentials_on_redirect_or_retry_missing_metadata_each_step()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config.model = "unknown".into();
+    let location = format!("{}/unexpected", config.base_url);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = super::tests::read_request(&mut socket).await;
+        assert!(request.starts_with("GET /v1/models "));
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(redirect.as_bytes()).await.unwrap();
+        drop(socket);
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = super::tests::read_request(&mut socket).await;
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            let response = http(
+                "200 OK",
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let client = AiClient::new().unwrap();
+    for _ in 0..2 {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        client
+            .stream_agent(
+                &config,
+                &key(),
+                &[ChatMessage::user(GOAL)],
+                None,
+                CancellationToken::new(),
+                sender,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.cached_window(&config),
+            Some((8000, WindowSource::Estimated))
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_during_metadata_lookup_does_not_post_or_cache_an_estimate() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config.model = "unknown".into();
+    let client = AiClient::new().unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(
+            super::tests::read_request(&mut socket)
+                .await
+                .starts_with("GET /v1/models ")
+        );
+        stop.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    let result = client
+        .stream_agent(
+            &config,
+            &key(),
+            &[ChatMessage::user(GOAL)],
+            None,
+            cancel,
+            sender,
+        )
+        .await;
+    assert!(matches!(result, Err(AiError::Cancelled)));
+    assert_eq!(client.cached_window(&config), None);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_window_discovers_then_learns_the_loaded_limit_without_resending_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config.model = "my-model".into();
+    let server = tokio::spawn(async move {
+        let success = http(
+            "200 OK",
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        let mut posts = Vec::new();
+        for (i, response) in [
+            http("200 OK", "application/json", r#"{"data":[{"id":"other","context_length":4096},{"id":"my-model","context_length":16384}]}"#),
+            http("400 Bad Request", "application/json", r#"{"error":{"message":"This model's maximum context length is 8192 tokens. You requested 14000 tokens."}}"#),
+            success.clone(), success,
+        ].into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = super::tests::read_request(&mut socket).await;
+            if i == 0 {
+                assert!(req.starts_with("GET /v1/models "));
+                assert!(!req.contains(GOAL));
+            } else {
+                assert!(req.starts_with("POST /v1/chat/completions "));
+                let body: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                posts.push(body["max_tokens"].as_u64().unwrap());
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+        posts
+    });
+    let client = AiClient::new().unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    for _ in 0..2 {
+        client
+            .stream_agent(
+                &config,
+                &key(),
+                &[ChatMessage::user(GOAL)],
+                None,
+                CancellationToken::new(),
+                sender.clone(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(sender);
+    let windows: Vec<_> = drain(receiver)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            StreamEvent::WindowResolved { window, source } => Some((window, source)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (16384, WindowSource::Server),
+            (8192, WindowSource::Adjusted),
+            (8192, WindowSource::Adjusted)
+        ]
+    );
+    assert_eq!(server.await.unwrap(), [3600, 1800, 1800]);
+    config.model = "different".into();
+    assert!(client.cached_window(&config).is_none());
 }
 
 #[tokio::test]
@@ -221,6 +381,7 @@ async fn cancellation_stops_automatic_length_continuation() {
     let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
     config.base_url = format!("http://{address}/v1");
     config.model = "gigachat4".into();
+    config.context_window_tokens = 8192;
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -295,6 +456,7 @@ async fn context_overflow_retry_shrinks_huge_editor_and_keeps_goal() {
     let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
     config.base_url = format!("http://{address}/v1");
     config.model = "gigachat4".into();
+    config.context_window_tokens = 8192;
     let (sender, receiver) = mpsc::unbounded_channel();
     AiClient::new()
         .unwrap()
@@ -353,6 +515,7 @@ async fn unauthorized_local_request_is_not_retried() {
     let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
     config.base_url = format!("http://{address}/v1");
     config.model = "gigachat4".into();
+    config.context_window_tokens = 8192;
     let (sender, _receiver) = mpsc::unbounded_channel();
     let error = AiClient::new()
         .unwrap()

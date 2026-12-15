@@ -8,6 +8,8 @@ use std::{
     },
 };
 
+mod autonomy;
+mod progress;
 mod task_panel;
 mod task_session;
 
@@ -16,7 +18,7 @@ use aircode_agent::{AgentAction, AgentExecutor, PermissionMode, tool_definitions
 use aircode_ai::{
     AgentProfile, AiClient, ApiKey, AppSettings, ChatMessage, CredentialStore, MAX_AGENT_PROFILES,
     MessageRole, ProviderConfig, ProviderKind, ReasoningEffort, Region, SettingsStore, StreamEvent,
-    ToolCall, summarize_conversation,
+    ToolCall, WindowSource, summarize_conversation,
 };
 use aircode_core::{NavigationPanel, WorkspaceState};
 use aircode_editor::Document;
@@ -152,7 +154,7 @@ fn local_read_page_bytes(window: usize) -> usize {
 }
 
 fn allows_background_summary(provider: &ProviderConfig) -> bool {
-    provider.effective_context_window().is_none()
+    provider.agent_window().is_none()
 }
 
 fn tool_path(call: &ToolCall) -> Option<PathBuf> {
@@ -787,6 +789,8 @@ pub struct Workspace {
     task_repeat: Option<([u8; 32], u8)>,
     task_resumed: bool,
     task_active: bool,
+    autonomy: autonomy::Autonomy,
+    window_source: Option<WindowSource>,
     context_usage: Option<(usize, usize)>,
     audit_expanded: bool,
     chat_scroll: ScrollHandle,
@@ -962,6 +966,8 @@ impl Workspace {
             task_repeat: None,
             task_resumed: false,
             task_active: false,
+            autonomy: Default::default(),
+            window_source: None,
             context_usage: None,
             audit_expanded: false,
             chat_scroll: ScrollHandle::new(),
@@ -1526,7 +1532,7 @@ impl Workspace {
         if self.streaming
             || self.summarizing
             || !allows_background_summary(&self.settings.provider)
-            || self.current_config.effective_context_window().is_some()
+            || self.current_config.agent_window().is_some()
         {
             return;
         }
@@ -1594,6 +1600,7 @@ impl Workspace {
         let messages = plan
             .included_messages()
             .iter()
+            .filter(|message| message.speaker() != autonomy::PROGRESS_SPEAKER)
             .map(|message| {
                 (
                     format!("{:?}", message.role()),
@@ -1767,6 +1774,7 @@ impl Workspace {
                     self.active_tool = None;
                     self.activity = AgentActivity::default();
                     self.modified_by_agent.clear();
+                    self.autonomy = Default::default();
                 }
                 self.project = Some(project);
                 if previous != next
@@ -2801,10 +2809,11 @@ impl Workspace {
     }
 
     fn receive_worker_events(
-        &self,
+        &mut self,
         mut receiver: mpsc::UnboundedReceiver<StreamEvent>,
         cx: &mut Context<Self>,
     ) {
+        self.track_auto_wait(cx);
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let mut batch = Vec::with_capacity(64);
@@ -2930,6 +2939,10 @@ impl Workspace {
                 if let Some(tokens) = usage.get("total_tokens").and_then(|value| value.as_u64()) {
                     self.status = format!("{tokens} tokens");
                 }
+            }
+            StreamEvent::WindowResolved { window, source } => {
+                self.window_source = Some(source);
+                self.context_usage = Some((0, window));
             }
             StreamEvent::ContextUsage { input, window } => {
                 self.context_usage = Some((input, window));
@@ -3136,9 +3149,7 @@ impl Workspace {
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
                 };
-                if (action.name != "report_progress" && self.permission.requires_approval(&action))
-                    || self.task_needs_approval(&action)
-                {
+                if self.needs_approval(&action, &call, cx) {
                     self.prepare_agent_activity(&call, AgentActivityState::Proposed);
                     let diff = self.tool_diff(&call);
                     self.pending_tool = Some((call, diff));
@@ -3147,7 +3158,8 @@ impl Workspace {
                     cx.notify();
                 } else {
                     self.prepare_agent_activity(&call, AgentActivityState::Running);
-                    self.execute_agent_action(call, cx);
+                    let direct = self.auto_running() && call.name == "run_command";
+                    self.execute_agent_action(call, direct, cx);
                 }
             }
             NextTool::FollowUp => self.start_followup(cx),
@@ -3182,7 +3194,7 @@ impl Workspace {
         })
     }
 
-    fn execute_agent_action(&mut self, call: ToolCall, cx: &mut Context<Self>) {
+    fn execute_agent_action(&mut self, call: ToolCall, direct_check: bool, cx: &mut Context<Self>) {
         let Some(root) = self
             .project
             .as_ref()
@@ -3197,7 +3209,10 @@ impl Workspace {
             self.complete_local_tool_error(&call, error, cx);
             return;
         };
-        if let Some(window) = self.current_config.effective_context_window() {
+        if direct_check {
+            executor = executor.with_project_checks();
+        }
+        if let Some(window) = self.current_window() {
             executor = executor.with_read_page_bytes(local_read_page_bytes(window));
         }
         if self.has_active_task() {
@@ -3312,7 +3327,10 @@ impl Workspace {
         let Some((call, _)) = self.pending_tool.take() else {
             return;
         };
-        self.execute_agent_action(call, cx);
+        if self.auto_running() {
+            self.autonomy.review_pending = false;
+        }
+        self.execute_agent_action(call, false, cx);
     }
 
     fn deny_pending_tool(&mut self, cx: &mut Context<Self>) {
@@ -3338,6 +3356,9 @@ impl Workspace {
     }
 
     fn permission_label(&self) -> &'static str {
+        if self.autonomy.enabled {
+            return self.tr("auto_active");
+        }
         match self.permission {
             PermissionMode::AskEvery => self.tr("ask_all"),
             PermissionMode::AskImportant => self.tr("ask_important"),
@@ -4535,6 +4556,16 @@ impl Workspace {
                             .enumerate()
                             .filter(|(_, entry)| chat_entry_visible(entry))
                             .map(|(index, entry)| {
+                                if entry.speaker == autonomy::PROGRESS_SPEAKER {
+                                    return div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(theme.muted)
+                                        .child(entry.content.clone())
+                                        .into_any_element();
+                                }
                                 let waiting = streaming
                                     && index == last
                                     && entry.state == ChatEntryState::Active;
@@ -4596,6 +4627,10 @@ impl Workspace {
                         )
                     })
                     .child(self.chat_input.clone())
+                    .when(
+                        self.project.is_some() && (self.autonomy.enabled || !self.streaming),
+                        |this| this.child(self.autonomy_controls(theme, cx)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -4993,7 +5028,14 @@ impl Workspace {
                     })
                     .when(provider.kind == ProviderKind::OpenAiCompatible, |this| {
                         let selected = provider.context_window_tokens;
-                        let effective_limits = provider.agent_limits();
+                        let detected = self.client.cached_window(provider);
+                        let mut effective_limits = detected.map_or_else(
+                            || provider.agent_limits(),
+                            |(size, _)| provider.agent_limits_for_window(size),
+                        );
+                        if self.autonomy.enabled && provider.limits.max_steps == 0 {
+                            effective_limits.max_steps = autonomy::AUTO_STEPS;
+                        }
                         let auto_label = self.tr("context_limit_auto");
                         let limit_value = |configured: usize, effective: usize| {
                             if configured == 0 {
@@ -5074,6 +5116,14 @@ impl Workspace {
                                     .text_color(theme.faint)
                                     .child(self.tr("context_limit_help")),
                             )
+                            .when_some(detected, |this, (size, source)| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.accent)
+                                        .child(format!("{} · {size}", self.window_label(source))),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -5187,9 +5237,16 @@ impl Workspace {
                     .child(
                         setting_row(self.tr("permission"), self.permission_label(), theme)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.permission = this.permission.next();
-                                this.settings.permission_mode = this.permission.code().into();
-                                this.persist_settings();
+                                if this.autonomy.enabled {
+                                    if this.streaming {
+                                        this.cancel_turn(cx);
+                                    }
+                                    this.autonomy.enabled = false;
+                                } else {
+                                    this.permission = this.permission.next();
+                                    this.settings.permission_mode = this.permission.code().into();
+                                    this.persist_settings();
+                                }
                                 cx.notify();
                             })),
                     )
@@ -7749,6 +7806,8 @@ mod tests {
         explicit.context_window_tokens = 16_000;
         assert!(!allows_background_summary(&explicit));
         explicit.context_window_tokens = 0;
+        assert!(!allows_background_summary(&explicit));
+        explicit.context_window_tokens = CONTEXT_WINDOW_OFF;
         assert!(allows_background_summary(&explicit));
         assert!(allows_background_summary(&ProviderConfig::default()));
     }
@@ -8446,6 +8505,7 @@ mod tests {
             cx.update(|_, app| {
                 view.update(app, |view, cx| {
                     view.set_language(language, cx);
+                    view.menu_open = false;
                     let mut task = task::start("Check the project");
                     task.paused = true;
                     task.steps = 48;
@@ -8506,6 +8566,48 @@ mod tests {
                 let button = cx.debug_bounds(selector).unwrap();
                 assert!(button.left() >= panel.left() && button.right() <= panel.right());
             }
+
+            let root = std::env::temp_dir().join(task::start("ui").task_id);
+            std::fs::create_dir_all(&root).unwrap();
+            view.update(cx, |view, _| {
+                view.project = Some(Project::open(&root).unwrap());
+                view.window_source = Some(WindowSource::Adjusted);
+            });
+            draw(cx, &view);
+            check_buttons(
+                cx,
+                language,
+                &[("auto-run", tr(language, "auto_run").into())],
+            );
+            let toggle = cx.debug_bounds("auto-run").unwrap();
+            cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+            draw(cx, &view);
+            check_buttons(
+                cx,
+                language,
+                &[
+                    ("auto-run", tr(language, "auto_allow").into()),
+                    ("auto-cancel", tr(language, "close").into()),
+                ],
+            );
+            for id in ["auto-run", "auto-cancel", "send-button"] {
+                let button = cx.debug_bounds(id).unwrap();
+                assert!(
+                    button.left() >= assistant.left()
+                        && button.right() <= assistant.right()
+                        && button.bottom() <= assistant.bottom(),
+                    "{id} {button:?}"
+                );
+            }
+            let confirm = cx.debug_bounds("auto-run").unwrap().center();
+            cx.simulate_click(confirm, gpui::Modifiers::default());
+            draw(cx, &view);
+            view.update(cx, |view, _| {
+                assert!(view.autonomy.enabled);
+                view.autonomy = Default::default();
+                view.project = None;
+            });
+            std::fs::remove_dir(&root).ok();
 
             for overlay in ["settings", "unsaved", "palette", "language", "menu"] {
                 cx.update(|_, app| {

@@ -12,6 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ApiKey, ChatMessage, ProviderConfig, ToolCall, sse::SseDecoder};
 
+mod windows;
+pub use windows::WindowSource;
+
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSIENT_RETRIES: usize = 2;
 const MAX_CONTINUATION_BYTES: usize = 16_000;
@@ -53,6 +56,10 @@ pub enum StreamEvent {
     },
     Compacting {
         window: usize,
+    },
+    WindowResolved {
+        window: usize,
+        source: WindowSource,
     },
     ContextUsage {
         input: usize,
@@ -114,6 +121,7 @@ impl Default for StreamTimeouts {
 
 pub struct AiClient {
     client: reqwest::Client,
+    windows: windows::WindowCache,
     timeouts: StreamTimeouts,
 }
 
@@ -128,6 +136,7 @@ impl AiClient {
             .map_err(|error| AiError::Transport(error.to_string()))?;
         Ok(Self {
             client,
+            windows: windows::WindowCache::default(),
             timeouts: StreamTimeouts::default(),
         })
     }
@@ -209,7 +218,15 @@ impl AiClient {
                 "Only HTTP and HTTPS are supported".into(),
             ));
         }
-        if resumable && let Some(window) = config.effective_context_window() {
+        if resumable && let Some(initial) = config.agent_window() {
+            let (window, source) = self
+                .windows
+                .resolve(config, api_key, &cancel, initial)
+                .await;
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let _ = events.send(StreamEvent::WindowResolved { window, source });
             return self
                 .stream_local(
                     &endpoint, api_key, config, messages, &tools, &cancel, &events, window,
@@ -299,10 +316,9 @@ impl AiClient {
         tools: &Option<serde_json::Value>,
         cancel: &CancellationToken,
         events: &mpsc::UnboundedSender<StreamEvent>,
-        window: usize,
+        mut window: usize,
     ) -> Result<(), AiError> {
-        let limits = config.agent_limits();
-        let max_continuations = limits.continuations;
+        let mut limits = config.agent_limits_for_window(window);
         let mut input_budget = limits.input_tokens;
         let mut reply_extra = 0;
         let mut tail = String::new();
@@ -371,6 +387,24 @@ impl AiClient {
             {
                 overflow_attempts += 1;
                 input_budget = next_budget;
+                reply_extra = 0;
+                if config.uses_auto_window()
+                    && let AiError::HttpStatus(_, message) | AiError::Protocol(message) = &error
+                {
+                    let smaller = crate::model_window::overflow_window(message)
+                        .filter(|&reported| reported < window)
+                        .unwrap_or_else(|| (window * 3 / 4).max(1024));
+                    if smaller < window {
+                        window = smaller;
+                        limits = config.agent_limits_for_window(window);
+                        input_budget = input_budget.min(limits.input_tokens);
+                        self.windows.save(config, window, WindowSource::Adjusted);
+                        let _ = events.send(StreamEvent::WindowResolved {
+                            window,
+                            source: WindowSource::Adjusted,
+                        });
+                    }
+                }
                 let delay = self
                     .timeouts
                     .retry_base
@@ -393,6 +427,7 @@ impl AiClient {
             ) || exposed_transport;
 
             if resumable_error {
+                let max_continuations = limits.continuations;
                 if continuation_attempts >= max_continuations {
                     return Err(error);
                 }
@@ -651,6 +686,11 @@ fn context_overflow_budget(error: &AiError, budget: usize) -> Option<usize> {
         "context window too small",
         "context window is too small",
         "context length exceeded",
+        "exceeds context length",
+        "exceeds the available context",
+        "exceed_context_size_error",
+        "exceed the available context",
+        "context overflow",
         "exceeds the context",
         "exceeds context window",
         "prompt is too long",

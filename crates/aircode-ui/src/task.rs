@@ -328,7 +328,7 @@ fn pending_label(call: &ToolCall) -> String {
     truncate_utf8(&label, MAX_PENDING_BYTES)
 }
 
-fn is_risky_pending(pending: &str) -> bool {
+pub(crate) fn is_risky_pending(pending: &str) -> bool {
     let tool = pending.split_whitespace().next().unwrap_or("");
     !matches!(
         tool,

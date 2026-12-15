@@ -15,7 +15,9 @@ use tokio::{
 };
 
 mod output;
+mod project_checks;
 pub use output::{clear_command_logs, command_output_tool};
+pub use project_checks::is_project_check;
 
 const DISCOVERY_LIMIT: usize = 500;
 const SEARCH_MATCH_LIMIT: usize = 100;
@@ -94,6 +96,7 @@ pub struct AgentExecutor {
     root_alias: PathBuf,
     read_page_bytes: usize,
     command_log: Option<output::CommandLogConfig>,
+    project_checks: bool,
 }
 
 impl AgentExecutor {
@@ -114,6 +117,7 @@ impl AgentExecutor {
             root_alias,
             read_page_bytes: READ_PAGE_BYTES,
             command_log: None,
+            project_checks: false,
         })
     }
 
@@ -128,6 +132,18 @@ impl AgentExecutor {
 
     pub fn with_command_log(mut self, directory: PathBuf, id: String) -> Self {
         self.command_log = Some(output::CommandLogConfig { directory, id });
+        self
+    }
+
+    /// Opt in to direct, shell-free execution of exact allowlisted project
+    /// validation commands.
+    ///
+    /// Only enable this for trusted projects: build scripts, test runners,
+    /// macros, and plugins can execute arbitrary code. When enabled,
+    /// `run_command` rejects commands that are not accepted by
+    /// [`is_project_check`] instead of falling back to a shell.
+    pub fn with_project_checks(mut self) -> Self {
+        self.project_checks = true;
         self
     }
 
@@ -658,7 +674,13 @@ impl AgentExecutor {
             return Err("Command cannot be empty".into());
         }
         let timeout = command_timeout(arguments)?;
-        let (mut process, cwd) = shell_command(&command, &self.root)?;
+        let (mut process, cwd) = if self.project_checks {
+            let process = project_checks::direct_command(&command)
+                .ok_or("Command is not an allowed project check")?;
+            (process, self.root.clone())
+        } else {
+            shell_command(&command, &self.root)?
+        };
         process
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -703,7 +725,8 @@ impl AgentExecutor {
             )),
             CommandOutcome::Exited(status) => Ok(truncate(
                 &format!(
-                    "stdout:\n{}\nstderr:\n{}\nexit status: {status}{}",
+                    "{}\nstdout:\n{}\nstderr:\n{}{}",
+                    output::status_first_line(status),
                     stdout.text(),
                     stderr.text(),
                     if stdout.truncated || stderr.truncated {
@@ -2216,6 +2239,38 @@ mod tests {
             assert!(attempt < 39, "command still holds the project directory");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn project_check_runs_in_project_root_with_no_shell() {
+        let root = project("check-root");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"aircode-check\"\nversion = \"0.0.1\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let executor = AgentExecutor::new(&root).unwrap().with_project_checks();
+        let result = executor.execute(&run_action("cargo check")).await.unwrap();
+        assert!(result.starts_with("Command succeeded ("), "{result}");
+        assert!(root.join("Cargo.lock").exists());
+        cleanup_path(&root);
+    }
+
+    #[tokio::test]
+    async fn project_checks_mode_refuses_unlisted_commands_without_shell() {
+        let root = project("project-checks-refusal");
+        assert!(!AgentExecutor::new(&root).unwrap().project_checks);
+        let executor = AgentExecutor::new(&root).unwrap().with_project_checks();
+        for command in [
+            "echo should-not-run",
+            "cargo test; echo shell",
+            "git status --short && echo shell",
+            "flutter.bat test",
+        ] {
+            let error = executor.execute(&run_action(command)).await.unwrap_err();
+            assert_eq!(error, "Command is not an allowed project check");
+        }
+        cleanup_path(&root);
     }
 
     #[test]
