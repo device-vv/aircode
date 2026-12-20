@@ -9,22 +9,23 @@
 
 ## English
 
-AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.6** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
+AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.7** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
 
 No Electron, embedded browser, CLI agent, or protocol-translating proxy is used. API keys stay in the operating system's credential store.
 
-### Download v0.3.6
+### Download v0.3.7
 
-Choose your archive on the [v0.3.6 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.6).
+Choose your archive on the [v0.3.7 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.7).
 
 - `aircode-windows-x86_64.zip` — extract and run `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — extract and run `./aircode` on a Linux x86_64 desktop with the same fontconfig, FreeType, Wayland, and X11 libraries used by CI.
 - `aircode-macos-arm64.tar.gz` — extract and run `./aircode` on Apple-silicon macOS.
 
-Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow runs automated tests on all three platforms. The Linux and macOS desktop interfaces have not been manually verified for 0.3.6.
+Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow runs automated tests on all three platforms. The Linux and macOS desktop interfaces have not been manually verified for 0.3.7.
 
-### Features in v0.3.6
+### Features in v0.3.7
 
+- [API connection permissions](#api-connection-permissions) let you approve HTTP or a specific self-signed HTTPS certificate for the current window.
 - [Auto run](#auto-run) lets the agent edit files and run selected checks in a trusted project, with progress updates in chat.
 - [Automatic context sizing](#small-local-models) reads the model's limit from an OpenAI-compatible server and adjusts the budget after context errors.
 - Open a complete project folder with a lazy file tree and filesystem change watching.
@@ -105,7 +106,9 @@ Official references: [Kimi Code overview](https://www.kimi.com/code/docs/en/) an
 
 The integration uses native HTTP/SSE with an `AIRcode/<version>` User-Agent. Provider and tool-call contract tests use local mock servers. Live access depends on your account and key; a real paid provider account was not used for release validation.
 
-**API connection permissions (source build)**. AIRcode asks before sending the first HTTP request, including model discovery and inline completion. HTTP exposes the API key and content in transit. For self-signed HTTPS, verify the SHA-256 fingerprint with the server owner before accepting. A certificate must be current and match the host. A different port or self-signed certificate requires a new decision. Closing the window or choosing **Reset all API connection permissions** in AI settings clears approvals and denials. Use the final API URL because redirects are disabled.
+### API connection permissions
+
+AIRcode asks before sending the first HTTP request, including model discovery and inline completion. HTTP exposes the API key and content in transit. For self-signed HTTPS, verify the SHA-256 fingerprint with the server owner before accepting. A certificate must be current and match the host. A different port or self-signed certificate requires a new decision. Closing the window or choosing **Reset all API connection permissions** in AI settings clears approvals and denials. Use the final API URL because redirects are disabled.
 
 ### Small local models
 
@@ -214,22 +217,23 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ## Русский
 
-AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.6** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
+AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.7** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
 
 Без Electron, встроенного браузера, CLI-агентов и прокси для преобразования протоколов. API-ключи хранятся в системном хранилище ОС.
 
-### Скачать v0.3.6
+### Скачать v0.3.7
 
-Выберите архив для своей системы на [странице релиза v0.3.6](https://github.com/device-vv/aircode/releases/tag/v0.3.6).
+Выберите архив для своей системы на [странице релиза v0.3.7](https://github.com/device-vv/aircode/releases/tag/v0.3.7).
 
 - `aircode-windows-x86_64.zip` — распакуйте и запустите `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — распакуйте и запустите `./aircode` в Linux x86_64 с библиотеками fontconfig, FreeType, Wayland и X11, которые использует CI.
 - `aircode-macos-arm64.tar.gz` — распакуйте и запустите `./aircode` на macOS с Apple Silicon.
 
-Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Перед публикацией на всех трёх платформах запускаются автоматические тесты. Графический интерфейс Linux и macOS для версии 0.3.6 вручную не проверяли.
+Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Перед публикацией на всех трёх платформах запускаются автоматические тесты. Графический интерфейс Linux и macOS для версии 0.3.7 вручную не проверяли.
 
-### Возможности v0.3.6
+### Возможности v0.3.7
 
+- В [окне подключения к API](#подключение-к-api) можно разрешить HTTP или подтвердить доверие к конкретному самоподписанному сертификату HTTPS.
 - В [автономном режиме](#автономная-работа) агент сам редактирует файлы, запускает типовые проверки в доверенном проекте и сообщает о ходе работы в чате.
 - [Автоопределение контекста](#небольшие-локальные-модели) запрашивает лимит модели у OpenAI-совместимого сервера и корректирует бюджет при переполнении.
 - Открытие всей папки проекта, ленивое дерево файлов и отслеживание изменений на диске.
@@ -310,7 +314,9 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 
 Используется нативный HTTP/SSE и `AIRcode/<version>` User-Agent. Контрактные тесты работают с локальными mock-серверами. Доступ зависит от аккаунта и ключа; реальный платный аккаунт для проверки релиза не использовался.
 
-**Подключение к API в сборке из исходников**. AIRcode спрашивает разрешение до первого HTTP-запроса, в том числе для списка моделей и автодополнения. При использовании HTTP ключ API и содержимое запросов передаются открыто. Для HTTPS с самоподписанным сертификатом сверьте отпечаток SHA-256 с владельцем сервера. Сертификат должен быть действующим и соответствовать адресу сервера. При смене порта или самоподписанного сертификата появится новый запрос. Разрешения и отказы действуют до закрытия окна. Их можно отменить в настройках ИИ кнопкой **Сбросить все разрешения на подключение к API**. Указывайте конечный адрес API, поскольку автоматические перенаправления отключены.
+### Подключение к API
+
+AIRcode спрашивает разрешение до первого HTTP-запроса, в том числе для списка моделей и автодополнения. При использовании HTTP ключ API и содержимое запросов передаются открыто. Для HTTPS с самоподписанным сертификатом сверьте отпечаток SHA-256 с владельцем сервера. Сертификат должен быть действующим и соответствовать адресу сервера. При смене порта или самоподписанного сертификата появится новый запрос. Разрешения и отказы действуют до закрытия окна. Их можно отменить в настройках ИИ кнопкой **Сбросить все разрешения на подключение к API**. Указывайте конечный адрес API, поскольку автоматические перенаправления отключены.
 
 ### Небольшие локальные модели
 
