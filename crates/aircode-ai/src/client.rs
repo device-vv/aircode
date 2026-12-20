@@ -12,6 +12,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ApiKey, ChatMessage, ProviderConfig, ToolCall, sse::SseDecoder};
 
+mod tls;
+pub(crate) mod trust;
+pub use trust::TrustRequest;
+#[cfg(test)]
+mod http_trust_tests;
+#[cfg(test)]
+mod tls_trust_tests;
 mod windows;
 pub use windows::WindowSource;
 
@@ -71,6 +78,7 @@ pub enum StreamEvent {
 
 #[derive(Debug)]
 pub enum AiError {
+    TrustDenied,
     Credentials(String),
     InvalidEndpoint(String),
     Transport(String),
@@ -86,6 +94,7 @@ pub enum AiError {
 impl fmt::Display for AiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::TrustDenied => formatter.write_str("API connection denied. Reset connection permissions in AI settings to try again."),
             Self::Credentials(message) => write!(formatter, "Credential error: {message}"),
             Self::InvalidEndpoint(message) => write!(formatter, "Invalid API endpoint: {message}"),
             Self::Transport(message) => write!(formatter, "Network error: {message}"),
@@ -120,22 +129,40 @@ impl Default for StreamTimeouts {
 }
 
 pub struct AiClient {
-    client: reqwest::Client,
+    transport: trust::Transport,
     windows: windows::WindowCache,
     timeouts: StreamTimeouts,
 }
 
 impl AiClient {
     pub fn new() -> Result<Self, AiError> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("AIRcode/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(30))
-            // Bound idle reads while allowing long, actively streaming responses.
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|error| AiError::Transport(error.to_string()))?;
+        Self::build(None)
+    }
+
+    pub fn with_trust_prompts() -> Result<(Self, mpsc::UnboundedReceiver<TrustRequest>), AiError> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        Ok((Self::build(Some(sender))?, receiver))
+    }
+
+    pub fn clear_trust(&self) {
+        self.transport.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_server() -> Result<Self, AiError> {
+        let (client, mut prompts) = Self::with_trust_prompts()?;
+        tokio::spawn(async move {
+            while let Some(prompt) = prompts.recv().await {
+                assert!(prompt.origin.starts_with("http://127.0.0.1:"));
+                prompt.respond(true);
+            }
+        });
+        Ok(client)
+    }
+
+    fn build(prompts: Option<mpsc::UnboundedSender<TrustRequest>>) -> Result<Self, AiError> {
         Ok(Self {
-            client,
+            transport: trust::Transport::new(prompts)?,
             windows: windows::WindowCache::default(),
             timeouts: StreamTimeouts::default(),
         })
@@ -221,8 +248,8 @@ impl AiClient {
         if resumable && let Some(initial) = config.agent_window() {
             let (window, source) = self
                 .windows
-                .resolve(config, api_key, &cancel, initial)
-                .await;
+                .resolve(&self.transport, config, api_key, &cancel, initial)
+                .await?;
             if cancel.is_cancelled() {
                 return Err(AiError::Cancelled);
             }
@@ -522,31 +549,10 @@ impl AiClient {
         events: &mpsc::UnboundedSender<StreamEvent>,
         progress: &mut StreamProgress,
     ) -> Result<(), AiError> {
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(AiError::Cancelled),
-            result = tokio::time::timeout(
-                self.timeouts.header,
-                self.client
-                    .post(endpoint.clone())
-                    .bearer_auth(api_key.expose())
-                    .json(body)
-                    .send(),
-            ) => {
-                match result {
-                    Ok(result) => {
-                        result.map_err(|error| AiError::Transport(error.to_string()))?
-                    }
-                    Err(_) => {
-                        return Err(AiError::Transport(format!(
-                            "The AI response stalled for {} seconds while waiting for headers",
-                            self.timeouts.header.as_secs_f32()
-                        )));
-                    }
-                }
-            },
-        };
-
+        let response = self
+            .transport
+            .send(endpoint, api_key, Some(body), self.timeouts.header, cancel)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             let message = tokio::select! {
@@ -1261,7 +1267,7 @@ mod local_tests;
 mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
     };
 
     use super::*;
@@ -1314,7 +1320,7 @@ mod tests {
         (format!("http://{address}/v1"), task)
     }
 
-    pub(super) async fn read_request(socket: &mut TcpStream) -> String {
+    pub(super) async fn read_request(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
         let mut request = Vec::new();
         let mut buffer = [0u8; 4096];
         loop {
@@ -1434,7 +1440,7 @@ mod tests {
             ),
             ChatMessage::tool_result("previous", "contents"),
         ];
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_agent(
                 &config,
@@ -1483,7 +1489,7 @@ mod tests {
         for interrupted in [batch, &format!("{batch}data: [DONE]\n\n")[..], missing] {
             let (config, server) = scripted_streams(vec![interrupted, valid]).await;
             let (sender, mut receiver) = mpsc::unbounded_channel();
-            AiClient::new()
+            AiClient::for_test_server()
                 .unwrap()
                 .stream_agent(
                     &config,
@@ -1516,7 +1522,7 @@ mod tests {
         for (bodies, retries) in [(vec![empty; 3], 2), (vec![filter], 0)] {
             let (config, server) = scripted_streams(bodies).await;
             let (sender, mut receiver) = mpsc::unbounded_channel();
-            let err = AiClient::new()
+            let err = AiClient::for_test_server()
                 .unwrap()
                 .stream_agent(
                     &config,
@@ -1547,7 +1553,7 @@ mod tests {
         let (config, server) = scripted_streams(vec!["data: [DONE]\n\n"]).await;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let mut client = AiClient::new().unwrap();
+        let mut client = AiClient::for_test_server().unwrap();
         client.timeouts.retry_base = Duration::from_secs(3);
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -1588,7 +1594,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         tokio::time::timeout(
             Duration::from_secs(3),
-            AiClient::new().unwrap().stream_chat(
+            AiClient::for_test_server().unwrap().stream_chat(
                 &config,
                 &key(),
                 &[],
@@ -1694,7 +1700,7 @@ mod tests {
         config.base_url = base_url;
         let (sender, mut receiver) = mpsc::unbounded_channel();
 
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_chat(
                 &config,
@@ -1739,7 +1745,7 @@ mod tests {
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
 
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_chat_with_tools(
                 &config,
@@ -1790,7 +1796,7 @@ mod tests {
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
 
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_chat_with_tools(
                 &config,
@@ -1841,7 +1847,7 @@ mod tests {
         config.base_url = base_url;
         let (sender, _) = mpsc::unbounded_channel();
 
-        let error = AiClient::new()
+        let error = AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
             .await
@@ -1870,7 +1876,7 @@ mod tests {
         cancel.cancel();
         let (sender, _) = mpsc::unbounded_channel();
 
-        let result = AiClient::new()
+        let result = AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], cancel, sender)
             .await;
@@ -1889,7 +1895,7 @@ mod tests {
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
 
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
             .await
@@ -1910,7 +1916,7 @@ mod tests {
         };
         let (sender, _) = mpsc::unbounded_channel();
 
-        let error = AiClient::new()
+        let error = AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
             .await
@@ -1936,7 +1942,7 @@ mod tests {
         };
         let (sender, _) = mpsc::unbounded_channel();
 
-        let error = AiClient::new()
+        let error = AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
             .await
@@ -1961,7 +1967,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let client = std::sync::Arc::new(AiClient::new().unwrap());
+        let client = std::sync::Arc::new(AiClient::for_test_server().unwrap());
         let task = {
             let cancel = cancel.clone();
             tokio::spawn(async move {
@@ -1999,7 +2005,7 @@ mod tests {
                 ..ProviderConfig::default()
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
-            let error = AiClient::new()
+            let error = AiClient::for_test_server()
                 .unwrap()
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
                 .await
@@ -2033,7 +2039,7 @@ mod tests {
                 ..ProviderConfig::default()
             };
             let (sender, mut receiver) = mpsc::unbounded_channel();
-            let error = AiClient::new()
+            let error = AiClient::for_test_server()
                 .unwrap()
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
                 .await
@@ -2069,7 +2075,7 @@ mod tests {
         let (sender, _) = mpsc::unbounded_channel();
         let error = tokio::time::timeout(
             Duration::from_secs(4),
-            AiClient::new()
+            AiClient::for_test_server()
                 .unwrap()
                 .with_test_timeouts(Duration::from_millis(250), STREAM_IDLE_TIMEOUT)
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender),
@@ -2111,7 +2117,7 @@ mod tests {
         let (sender, _) = mpsc::unbounded_channel();
         let error = tokio::time::timeout(
             Duration::from_secs(4),
-            AiClient::new()
+            AiClient::for_test_server()
                 .unwrap()
                 .with_test_timeouts(Duration::from_millis(250), Duration::from_millis(250))
                 .stream_chat(&config, &key(), &[], CancellationToken::new(), sender),
@@ -2138,7 +2144,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let (sender, _) = mpsc::unbounded_channel();
-        let client = std::sync::Arc::new(AiClient::new().unwrap());
+        let client = std::sync::Arc::new(AiClient::for_test_server().unwrap());
         let task = {
             let cancel = cancel.clone();
             tokio::spawn(async move {
@@ -2166,7 +2172,7 @@ mod tests {
             ..ProviderConfig::default()
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_chat(&config, &key(), &[], CancellationToken::new(), sender)
             .await
@@ -2208,7 +2214,7 @@ mod tests {
             ..ProviderConfig::default()
         };
         let (sender, _) = mpsc::unbounded_channel();
-        let error = AiClient::new()
+        let error = AiClient::for_test_server()
             .unwrap()
             .stream_chat_with_tools(
                 &config,

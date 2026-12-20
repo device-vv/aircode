@@ -108,6 +108,25 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "model") => "Model",
         (Language::English, "model_id") => "Model ID",
         (Language::English, "base_url") => "Base URL",
+        (Language::English, "trust_http") => "Allow an unencrypted HTTP connection?",
+        (Language::English, "trust_https") => "Trust this self-signed certificate?",
+        (Language::English, "trust_http_warning") => {
+            "The server will receive your API key, code and messages without encryption. Anyone on the network path could read or change them."
+        }
+        (Language::English, "trust_https_warning") => {
+            "The system cannot verify this server’s identity. Compare the SHA-256 fingerprint below with the one from the server owner before trusting it."
+        }
+        (Language::English, "trust_scope") => {
+            "AIRcode remembers your choice for this server until you close the window. You can reset it in AI settings."
+        }
+        (Language::English, "trust_allow_http") => "Allow HTTP",
+        (Language::English, "trust_allow_https") => "Trust certificate",
+        (Language::English, "trust_deny") => "Deny",
+        (Language::English, "trust_reset") => "Reset all API connection permissions",
+        (Language::English, "trust_cleared") => "API connection permissions reset",
+        (Language::English, "trust_denied") => {
+            "API connection denied. Reset connection permissions in AI settings to try again."
+        }
         (Language::English, "context_limit") => "Context limit (tokens)",
         (Language::English, "context_limit_auto") => "Auto",
         (Language::English, "context_limit_help") => {
@@ -394,6 +413,25 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "model") => "Модель",
         (Language::Russian, "model_id") => "Идентификатор модели",
         (Language::Russian, "base_url") => "Базовый URL",
+        (Language::Russian, "trust_http") => "Разрешить подключение по HTTP?",
+        (Language::Russian, "trust_https") => "Доверять самоподписанному сертификату?",
+        (Language::Russian, "trust_http_warning") => {
+            "Ключ API, код и сообщения будут передаваться без шифрования. По пути к серверу их могут прочитать или изменить."
+        }
+        (Language::Russian, "trust_https_warning") => {
+            "Система не может подтвердить подлинность сервера. Прежде чем доверять сертификату, сверьте отпечаток SHA-256 с тем, который дал владелец сервера."
+        }
+        (Language::Russian, "trust_scope") => {
+            "AIRcode запомнит выбор для этого сервера до закрытия окна. Сбросить его можно в настройках ИИ."
+        }
+        (Language::Russian, "trust_allow_http") => "Разрешить HTTP",
+        (Language::Russian, "trust_allow_https") => "Доверять сертификату",
+        (Language::Russian, "trust_deny") => "Отклонить",
+        (Language::Russian, "trust_reset") => "Сбросить все разрешения на подключение к API",
+        (Language::Russian, "trust_cleared") => "Разрешения на подключение к API сброшены",
+        (Language::Russian, "trust_denied") => {
+            "Подключение к API отклонено. Чтобы повторить запрос, сбросьте разрешения в настройках ИИ."
+        }
         (Language::Russian, "context_limit") => "Лимит контекста (токены)",
         (Language::Russian, "context_limit_auto") => "Авто",
         (Language::Russian, "context_limit_help") => {

@@ -9,6 +9,7 @@ use std::{
 };
 
 mod autonomy;
+mod connection_trust;
 mod progress;
 mod task_panel;
 mod task_session;
@@ -822,6 +823,7 @@ pub struct Workspace {
     summarizing: bool,
     runtime: Arc<Runtime>,
     client: Arc<AiClient>,
+    pending_trust: Option<aircode_ai::TrustRequest>,
 }
 
 impl Workspace {
@@ -915,7 +917,7 @@ impl Workspace {
             .enable_all()
             .build()
             .expect("failed to start async runtime");
-        let client = Arc::new(AiClient::new().expect("failed to initialize HTTP client"));
+        let client = Self::connection_client(cx);
         let history_store = settings_store
             .as_ref()
             .and_then(SettingsStore::config_dir)
@@ -1001,6 +1003,7 @@ impl Workspace {
             summarizing: false,
             runtime: Arc::new(runtime),
             client,
+            pending_trust: None,
         }
     }
 
@@ -1077,6 +1080,10 @@ impl Workspace {
     }
 
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        if self.pending_trust.is_some() {
+            self.respond_trust(false, cx);
+            return;
+        }
         if self.pending_tool.is_some() {
             self.cancel_turn(cx);
         }
@@ -2790,6 +2797,7 @@ impl Workspace {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.streaming = true;
         self.agent_turn.begin_response();
+        let denied = self.tr("trust_denied");
         self.runtime.spawn(async move {
             let result = if interactive {
                 client
@@ -2801,7 +2809,11 @@ impl Workspace {
                     .await
             };
             if let Err(error) = result {
-                let _ = sender.send(StreamEvent::Error(error.to_string()));
+                let message = match error {
+                    aircode_ai::AiError::TrustDenied => denied.to_owned(),
+                    error => error.to_string(),
+                };
+                let _ = sender.send(StreamEvent::Error(message));
             }
         });
         self.receive_worker_events(receiver, cx);
@@ -5016,6 +5028,14 @@ impl Workspace {
                             .text_color(theme.faint)
                             .child(provider.base_url.clone()),
                     )
+                    .child(
+                        action_button(self.tr("trust_reset"), "trust-reset", false, theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.client.clear_trust();
+                                this.status = this.tr("trust_cleared").into();
+                                cx.notify();
+                            })),
+                    )
                     .when(!provider.model_options().is_empty(), |this| {
                         this.child(
                             setting_row(self.tr("model"), provider.model.clone(), theme)
@@ -6272,6 +6292,20 @@ impl Render for Workspace {
                 self.pending_discard.is_some() || self.close_confirmation_open,
                 |this| this.child(self.unsaved_panel(theme, cx)),
             )
+            .when_some(self.pending_trust.as_ref(), |root, request| {
+                // Preserve editor focus: blurring it would cancel inline completion
+                // and dismiss the very prompt needed to authorize it.
+                root.capture_key_down(cx.listener(
+                    |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.respond_trust(false, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    },
+                ))
+                .child(self.trust_panel(request, theme, cx))
+            })
             .map(|root| with_resize_handles(root, window))
     }
 }

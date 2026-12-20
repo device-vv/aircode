@@ -105,6 +105,8 @@ Official references: [Kimi Code overview](https://www.kimi.com/code/docs/en/) an
 
 The integration uses native HTTP/SSE with an `AIRcode/<version>` User-Agent. Provider and tool-call contract tests use local mock servers. Live access depends on your account and key; a real paid provider account was not used for release validation.
 
+**API connection permissions (source build)**. AIRcode asks before sending the first HTTP request, including model discovery and inline completion. HTTP exposes the API key and content in transit. For self-signed HTTPS, verify the SHA-256 fingerprint with the server owner before accepting. A certificate must be current and match the host. A different port or self-signed certificate requires a new decision. Closing the window or choosing **Reset all API connection permissions** in AI settings clears approvals and denials. Use the final API URL because redirects are disabled.
+
 ### Small local models
 
 Open a project folder. In AI settings choose **OpenAI Compatible**, enter the server URL, model ID and key, then leave the context limit on **Auto**. At the first chat request AIRcode asks the same server for `/models` with a two-second timeout. The lookup sends no project files or chat. AIRcode uses the matching model’s context metadata, falling back to 8,192 tokens for `gigachat4` and unknown remote models or 8,000 for other local models. It can reduce the budget on a context overflow and remember the correction in memory for 15 minutes. The task panel shows the source of the limit. A manual limit or **Off** skips discovery.
@@ -307,6 +309,8 @@ K3.1 Pro всегда использует thinking. Доступны `low`, `hi
 - **OpenAI-совместимые** сервисы с пользовательскими `base_url` и model ID.
 
 Используется нативный HTTP/SSE и `AIRcode/<version>` User-Agent. Контрактные тесты работают с локальными mock-серверами. Доступ зависит от аккаунта и ключа; реальный платный аккаунт для проверки релиза не использовался.
+
+**Подключение к API в сборке из исходников**. AIRcode спрашивает разрешение до первого HTTP-запроса, в том числе для списка моделей и автодополнения. При использовании HTTP ключ API и содержимое запросов передаются открыто. Для HTTPS с самоподписанным сертификатом сверьте отпечаток SHA-256 с владельцем сервера. Сертификат должен быть действующим и соответствовать адресу сервера. При смене порта или самоподписанного сертификата появится новый запрос. Разрешения и отказы действуют до закрытия окна. Их можно отменить в настройках ИИ кнопкой **Сбросить все разрешения на подключение к API**. Указывайте конечный адрес API, поскольку автоматические перенаправления отключены.
 
 ### Небольшие локальные модели
 

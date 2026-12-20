@@ -68,7 +68,7 @@ async fn auto_discovery_does_not_forward_credentials_on_redirect_or_retry_missin
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let client = AiClient::new().unwrap();
+    let client = AiClient::for_test_server().unwrap();
     for _ in 0..2 {
         let (sender, _receiver) = mpsc::unbounded_channel();
         client
@@ -96,7 +96,7 @@ async fn stop_during_metadata_lookup_does_not_post_or_cache_an_estimate() {
     let mut config = ProviderConfig::new(crate::ProviderKind::OpenAiCompatible);
     config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     config.model = "unknown".into();
-    let client = AiClient::new().unwrap();
+    let client = AiClient::for_test_server().unwrap();
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let server = tokio::spawn(async move {
@@ -161,7 +161,7 @@ async fn auto_window_discovers_then_learns_the_loaded_limit_without_resending_me
         }
         posts
     });
-    let client = AiClient::new().unwrap();
+    let client = AiClient::for_test_server().unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
     for _ in 0..2 {
         client
@@ -227,7 +227,7 @@ async fn gigachat4_local_long_history_compacts_and_continues_to_stop() {
     );
     let (loopback, server) = scripted_streams(bodies.iter().map(String::as_str).collect()).await;
     let (sender, receiver) = mpsc::unbounded_channel();
-    AiClient::new()
+    AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &giga(loopback),
@@ -289,7 +289,7 @@ async fn incomplete_length_tool_json_dispatches_only_the_fresh_call() {
     let fresh = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fresh\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
     let (loopback, server) = scripted_streams(vec![partial, fresh]).await;
     let (sender, receiver) = mpsc::unbounded_channel();
-    AiClient::new()
+    AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &giga(loopback),
@@ -330,7 +330,7 @@ async fn repeated_identical_length_fragments_are_bounded() {
     );
     let (loopback, server) = scripted_streams(vec![repeated; 3]).await;
     let (sender, receiver) = mpsc::unbounded_channel();
-    let error = AiClient::new()
+    let error = AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &giga(loopback),
@@ -386,7 +386,7 @@ async fn cancellation_stops_automatic_length_continuation() {
     let task_cancel = cancel.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
-        AiClient::new()
+        AiClient::for_test_server()
             .unwrap()
             .stream_agent(
                 &config,
@@ -458,7 +458,7 @@ async fn context_overflow_retry_shrinks_huge_editor_and_keeps_goal() {
     config.model = "gigachat4".into();
     config.context_window_tokens = 8192;
     let (sender, receiver) = mpsc::unbounded_channel();
-    AiClient::new()
+    AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &config,
@@ -517,7 +517,7 @@ async fn unauthorized_local_request_is_not_retried() {
     config.model = "gigachat4".into();
     config.context_window_tokens = 8192;
     let (sender, _receiver) = mpsc::unbounded_channel();
-    let error = AiClient::new()
+    let error = AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &config,
@@ -539,7 +539,7 @@ async fn reasoning_only_length_prompts_for_a_short_step_without_replaying_privat
     let next = "data: {\"choices\":[{\"delta\":{\"content\":\"checked\"},\"finish_reason\":\"stop\"}]}\n\n";
     let (cfg, server) = scripted_streams(vec![first, next]).await;
     let (tx, rx) = mpsc::unbounded_channel();
-    AiClient::new()
+    AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &giga(cfg),
@@ -568,7 +568,7 @@ async fn explicit_output_and_continuation_caps_are_hard_limits() {
     config.limits.output_tokens = 1200;
     config.limits.continuations = 1;
     let (tx, rx) = mpsc::unbounded_channel();
-    let result = AiClient::new()
+    let result = AiClient::for_test_server()
         .unwrap()
         .stream_agent(
             &config,

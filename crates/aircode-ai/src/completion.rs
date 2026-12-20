@@ -274,7 +274,7 @@ mod tests {
         let key = ApiKey::new("test-key".into()).unwrap();
         let messages = completion_messages("let x = ", 8, "Rust").unwrap();
         let result = request_completion(
-            &AiClient::new().unwrap(),
+            &AiClient::for_test_server().unwrap(),
             &config,
             &key,
             &messages,
@@ -327,7 +327,7 @@ mod tests {
         let mut config = ProviderConfig::new(crate::ProviderKind::DeepSeek);
         config.base_url = format!("http://{address}");
         let error = request_completion(
-            &AiClient::new().unwrap(),
+            &AiClient::for_test_server().unwrap(),
             &config,
             &ApiKey::new("test-key".into()).unwrap(),
             &completion_messages("let x = ", 8, "Rust").unwrap(),
@@ -393,7 +393,7 @@ mod tests {
             ("assistant".into(), format!("second{}", "b".repeat(40_000))),
         ];
         let result = summarize_conversation(
-            &AiClient::new().unwrap(),
+            &AiClient::for_test_server().unwrap(),
             &config,
             &ApiKey::new("test-key".into()).unwrap(),
             None,

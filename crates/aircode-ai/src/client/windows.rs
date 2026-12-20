@@ -26,25 +26,27 @@ fn cache_key(config: &ProviderConfig) -> (String, String) {
 impl WindowCache {
     pub(super) async fn resolve(
         &self,
+        transport: &trust::Transport,
         config: &ProviderConfig,
         key: &ApiKey,
         cancel: &CancellationToken,
         fallback: usize,
-    ) -> (usize, WindowSource) {
+    ) -> Result<(usize, WindowSource), AiError> {
         if !config.uses_auto_window() {
-            return (fallback, WindowSource::Manual);
+            return Ok((fallback, WindowSource::Manual));
         }
         if let Some(value) = self.get(config) {
-            return value;
+            return Ok(value);
         }
-        let (window, source) = match crate::model_window::discover(config, key, cancel).await {
-            Some(size) => (size, WindowSource::Server),
-            None => (fallback, WindowSource::Estimated),
-        };
+        let (window, source) =
+            match crate::model_window::discover(transport, config, key, cancel).await? {
+                Some(size) => (size, WindowSource::Server),
+                None => (fallback, WindowSource::Estimated),
+            };
         if !cancel.is_cancelled() {
             self.save(config, window, source);
         }
-        (window, source)
+        Ok((window, source))
     }
 
     fn get(&self, config: &ProviderConfig) -> Option<(usize, WindowSource)> {

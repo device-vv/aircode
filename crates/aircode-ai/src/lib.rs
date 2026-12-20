@@ -7,7 +7,7 @@ mod provider;
 mod settings;
 mod sse;
 
-pub use client::{AiClient, AiError, StreamEvent, WindowSource};
+pub use client::{AiClient, AiError, StreamEvent, TrustRequest, WindowSource};
 pub use completion::{
     completion_messages, request_completion, summarize_conversation, summary_messages,
 };

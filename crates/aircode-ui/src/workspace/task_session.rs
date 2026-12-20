@@ -499,6 +499,18 @@ mod tests {
         time::Duration,
     };
 
+    fn allow_test_server(ws: &mut Workspace, url: &str) {
+        let (client, mut prompts) = AiClient::with_trust_prompts().unwrap();
+        ws.client = Arc::new(client);
+        let origin = url.strip_suffix("/v1").unwrap().to_owned();
+        ws.runtime.spawn(async move {
+            while let Some(prompt) = prompts.recv().await {
+                assert_eq!(prompt.origin, origin);
+                prompt.respond(true);
+            }
+        });
+    }
+
     fn test_project(
         cx: &mut gpui::TestAppContext,
         test: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
@@ -637,6 +649,7 @@ mod tests {
             ws.permission = PermissionMode::AskEvery;
             ws.autonomy.enabled = true;
             ws.current_config = ProviderConfig::new(ProviderKind::OpenAiCompatible);
+            allow_test_server(ws, &url);
             ws.current_config.base_url = url;
             ws.current_config.model = "gigachat4".into();
             assert_eq!(ws.current_config.context_window_tokens, 0);
@@ -900,6 +913,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         test_project(cx, |ws, cx| {
+            allow_test_server(ws, &url);
             ws.current_config.base_url = url;
             let config = ws.current_config.clone();
             let goal = "Сверь результаты тестов и сборки";

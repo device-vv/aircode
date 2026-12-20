@@ -11,36 +11,33 @@ const MAX_METADATA_DEPTH: u8 = 6;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) async fn discover(
+    transport: &crate::client::trust::Transport,
     config: &crate::ProviderConfig,
     key: &crate::ApiKey,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Option<usize> {
-    if cancel.is_cancelled() || config.model.trim().is_empty() {
-        return None;
-    }
-    let url = models_url(config)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DISCOVERY_TIMEOUT)
-        .build()
-        .ok()?;
+) -> Result<Option<usize>, crate::AiError> {
+    let Some(url) = models_url(config) else {
+        return Ok(None);
+    };
+    let response = match transport
+        .send(&url, key, None, DISCOVERY_TIMEOUT, cancel)
+        .await
+    {
+        Ok(response) => response,
+        Err(crate::AiError::Transport(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let body = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return None,
-        result = tokio::time::timeout(DISCOVERY_TIMEOUT, fetch(&client, &url, key)) => result.ok()??,
+        _ = cancel.cancelled() => return Err(crate::AiError::Cancelled),
+        result = tokio::time::timeout(DISCOVERY_TIMEOUT, fetch(response, &url)) => result.ok().flatten(),
     };
-    let response: Value = serde_json::from_slice(&body).ok()?;
-    window_for_model(&response, &config.model)
+    Ok(body
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+        .and_then(|response| window_for_model(&response, &config.model)))
 }
 
-async fn fetch(client: &reqwest::Client, url: &Url, key: &crate::ApiKey) -> Option<Vec<u8>> {
-    let response = client
-        .get(url.clone())
-        .bearer_auth(key.expose())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .ok()?;
+async fn fetch(response: reqwest::Response, url: &Url) -> Option<Vec<u8>> {
     if !response.status().is_success() || !same_origin(url, response.url()) {
         return None;
     }
