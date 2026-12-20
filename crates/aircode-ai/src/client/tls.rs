@@ -107,9 +107,19 @@ fn valid_self_signed(der: &CertificateDer<'_>, name: &ServerName<'_>, now: UnixT
         && cert.verify_signature(None).is_ok()
 }
 
+// rustls-platform-verifier 0.7 wraps unmapped Apple OSStatus codes as
+// "<localized message>: <code>". Match only the final errSecNotTrusted code.
+// The message may contain the certificate name, so never search its contents.
+#[cfg(any(target_os = "macos", test))]
+fn apple_untrusted(message: &str) -> bool {
+    message.ends_with(": -67843")
+}
+
 fn can_check_leaf(error: &CertificateError) -> bool {
     match error {
         CertificateError::UnknownIssuer => true,
+        #[cfg(target_os = "macos")]
+        CertificateError::Other(other) if apple_untrusted(&other.0.to_string()) => true,
         // Some self-signed server certificates have the CA flag. Linux webpki
         // reports that before checking the issuer. Only pin this exact leaf,
         // never accept descendants or install it as a new root.
@@ -178,6 +188,23 @@ mod tests {
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
+
+    #[test]
+    fn apple_untrusted_matches_only_the_final_osstatus() {
+        assert!(apple_untrusted(
+            "“rcgen self signed cert” certificate is not trusted: -67843"
+        ));
+        assert!(apple_untrusted("Нет доверия к сертификату: -67843"));
+        for error in [
+            "“cert: -67843” certificate revoked: -67820",
+            "Trust explicitly denied: -67654",
+            "Host name mismatch: -67602",
+            "Unknown error: -678430",
+            "Unknown error",
+        ] {
+            assert!(!apple_untrusted(error));
+        }
+    }
 
     #[test]
     fn ordinary_https_uses_platform_root_and_hostname_validation() {
