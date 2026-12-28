@@ -22,16 +22,21 @@ pub fn run() {
         document::register_actions(cx);
         text_input::register_actions(cx);
         workspace::register_actions(cx);
-        let project_path = std::env::args_os()
-            .skip(1)
-            .find_map(|argument| {
-                if argument == "--project" {
-                    std::env::args_os().nth(2)
-                } else {
-                    None
+        let mut args = std::env::args_os().skip(1);
+        let mut project_path = None;
+        let mut files = Vec::new();
+        while let Some(argument) = args.next() {
+            if argument == "--project" {
+                project_path = args.next().map(PathBuf::from);
+            } else if !argument.to_string_lossy().starts_with('-') {
+                let path = PathBuf::from(argument);
+                if path.is_dir() {
+                    project_path = Some(path)
+                } else if path.is_file() {
+                    files.push(path)
                 }
-            })
-            .map(PathBuf::from);
+            }
+        }
         let initial_size = cx
             .primary_display()
             .map(|display| window_frame::initial_size(display.bounds().size))
@@ -62,6 +67,9 @@ pub fn run() {
                     let workspace = cx.new(Workspace::new);
                     if let Some(path) = project_path.clone() {
                         workspace.update(cx, |this, cx| this.open_project_path(path, cx));
+                    }
+                    for file in files.iter().cloned() {
+                        workspace.update(cx, |ws, cx| ws.open_document_path(file, cx));
                     }
                     workspace.update(cx, |this, cx| this.focus_document(window, cx));
                     workspace

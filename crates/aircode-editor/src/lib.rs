@@ -1,16 +1,19 @@
 use std::{
     error::Error,
-    fmt, fs,
+    fmt,
     ops::Range,
     path::{Path, PathBuf},
 };
 
 use unicode_segmentation::UnicodeSegmentation;
+mod save;
+pub use save::DiskChange;
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum DocumentError {
+    ChangedOnDisk(DiskChange),
     Io(String),
     TooLarge(u64),
     InvalidRange,
@@ -19,6 +22,8 @@ pub enum DocumentError {
 impl fmt::Display for DocumentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ChangedOnDisk(_) => formatter
+                .write_str("The file changed on disk. Check the disk version before saving."),
             Self::Io(message) => write!(formatter, "{message}"),
             Self::TooLarge(size) => write!(
                 formatter,
@@ -80,11 +85,7 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DocumentError> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path).map_err(io_error)?;
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(DocumentError::TooLarge(metadata.len()));
-        }
-        let text = fs::read_to_string(path).map_err(io_error)?;
+        let text = save::read_text(path)?;
         let mut document = Self::from_text(text);
         document.path = Some(path.to_path_buf());
         Ok(document)
@@ -98,14 +99,6 @@ impl Document {
         self.save_as(path)
     }
 
-    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), DocumentError> {
-        let path = path.as_ref();
-        fs::write(path, self.text.as_bytes()).map_err(io_error)?;
-        self.path = Some(path.to_path_buf());
-        self.saved_text = self.text.clone();
-        Ok(())
-    }
-
     /// Reload an unmodified document from disk. Dirty buffers are never
     /// replaced; callers must resolve that conflict explicitly.
     pub fn reload_clean(&mut self) -> Result<bool, DocumentError> {
@@ -116,6 +109,9 @@ impl Document {
             return Ok(false);
         };
         let replacement = Self::open(path)?;
+        if self.text == replacement.text {
+            return Ok(false);
+        }
         self.text = replacement.text;
         self.saved_text = self.text.clone();
         let mut end = self.selection.end.min(self.text.len());
@@ -159,6 +155,27 @@ impl Document {
                 .filter(|(_, byte)| *byte == b'\n')
                 .map(|(index, _)| index + 1),
         );
+    }
+
+    // Keep the prefix intact and shift only the offsets following the edit.
+    // A newline at byte n owns the start at n + 1.
+    fn apply_edit(&mut self, range: Range<usize>, value: &str) {
+        let first = self
+            .line_starts
+            .partition_point(|&offset| offset <= range.start);
+        let after = self
+            .line_starts
+            .partition_point(|&offset| offset <= range.end);
+        if range.len() != value.len() {
+            for offset in &mut self.line_starts[after..] {
+                *offset = *offset - range.len() + value.len();
+            }
+        }
+        self.line_starts.splice(
+            first..after,
+            value.match_indices('\n').map(|(i, _)| range.start + i + 1),
+        );
+        self.text.replace_range(range, value);
     }
 
     /// Number of lines. An empty document still has one editable line.
@@ -262,8 +279,7 @@ impl Document {
         }
         let selection_before = self.selection.clone();
         let deleted = self.text[range.clone()].to_string();
-        self.text.replace_range(range.clone(), replacement);
-        self.reindex();
+        self.apply_edit(range.clone(), replacement);
         let cursor = range.start + replacement.len();
         self.selection = cursor..cursor;
         self.undo.push(EditRecord {
@@ -281,11 +297,10 @@ impl Document {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
-        self.text.replace_range(
+        self.apply_edit(
             edit.range.start..edit.range.start + edit.inserted.len(),
             &edit.deleted,
         );
-        self.reindex();
         self.selection = edit.selection_before.clone();
         self.redo.push(edit);
         true
@@ -295,8 +310,7 @@ impl Document {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
-        self.text.replace_range(edit.range.clone(), &edit.inserted);
-        self.reindex();
+        self.apply_edit(edit.range.clone(), &edit.inserted);
         self.selection = edit.selection_after.clone();
         self.undo.push(edit);
         true
@@ -390,6 +404,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(document.line_col(), (2, 2));
+    }
+
+    #[test]
+    fn incremental_lines_match_a_full_index_after_edits_and_undo() {
+        let source = "a\r\nПривет\n🦀 end\n";
+        for (start, _) in source.char_indices() {
+            for end in source
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([source.len()])
+                .filter(|i| *i >= start)
+            {
+                for replacement in ["", "\n", "🍏", "a\r\nb\n"] {
+                    let mut doc = Document::from_text(source);
+                    doc.replace_range(start..end, replacement).unwrap();
+                    let expected = Document::from_text(doc.text());
+                    assert_eq!(doc.line_starts, expected.line_starts);
+                    if doc.undo() {
+                        assert_eq!(doc.line_starts, Document::from_text(source).line_starts);
+                        assert!(doc.redo());
+                        assert_eq!(doc.line_starts, expected.line_starts);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

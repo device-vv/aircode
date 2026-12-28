@@ -6,48 +6,74 @@
 
 use tokio::process::Command;
 
-type CheckSpec = (&'static str, &'static [&'static str]);
+/// Exact, tokenized validation commands. No shell expansion, user-supplied
+/// arguments or arbitrary scripts. Checks still run project code.
+pub const PROJECT_CHECKS: &[&str] = &[
+    "cargo check",
+    "cargo test",
+    "cargo test --workspace",
+    "cargo check --workspace",
+    "cargo clippy",
+    "cargo fmt --all -- --check",
+    "cargo test --locked",
+    "cargo test --workspace --locked",
+    "go test ./...",
+    "go vet ./...",
+    "dart analyze",
+    "dart test",
+    "flutter analyze",
+    "flutter test",
+    "python -m pytest",
+    "python -m unittest",
+    "python3 -m pytest",
+    "python3 -m unittest",
+    "pytest",
+    "git status --short",
+    "git diff --check",
+    "npm test",
+    "npm run build",
+    "npm run lint",
+    "pnpm test",
+    "pnpm run build",
+    "pnpm run lint",
+    "yarn test",
+    "yarn build",
+    "yarn lint",
+    "dotnet test",
+    "dotnet build",
+    "swift test",
+    "bundle exec rspec",
+    "mvn test",
+    "gradle test",
+    "bun test",
+    "deno test",
+    "zig build test",
+];
 
-/// Returns whether `command` is an exact, allowlisted project validation
-/// command.
-///
-/// Matching is exact: extra whitespace, arguments, paths, environment
-/// assignments, shell operators, and newlines are rejected. Because these
-/// commands may execute project-controlled code, callers must only enable
-/// automatic approval for trusted projects.
 pub fn is_project_check(command: &str) -> bool {
-    project_check(command).is_some()
+    PROJECT_CHECKS.contains(&command)
 }
 
 pub(crate) fn direct_command(command: &str) -> Option<Command> {
-    let (program, args) = project_check(command)?;
+    let literal = PROJECT_CHECKS
+        .iter()
+        .find(|candidate| **candidate == command)?;
+    let mut args = literal.split(' ');
+    let program = args.next()?;
+    #[cfg(windows)]
+    let program = match program {
+        "npm" => "npm.cmd",
+        "pnpm" => "pnpm.cmd",
+        "yarn" => "yarn.cmd",
+        "flutter" => "flutter.bat",
+        "mvn" => "mvn.cmd",
+        "gradle" => "gradle.bat",
+        "bundle" => "bundle.bat",
+        p => p,
+    };
     let mut process = Command::new(program);
     process.args(args);
     Some(process)
-}
-
-fn project_check(command: &str) -> Option<CheckSpec> {
-    match command {
-        "cargo check" => Some(("cargo", &["check"])),
-        "cargo test" => Some(("cargo", &["test"])),
-        "cargo test --workspace" => Some(("cargo", &["test", "--workspace"])),
-        "cargo check --workspace" => Some(("cargo", &["check", "--workspace"])),
-        "cargo clippy" => Some(("cargo", &["clippy"])),
-        "cargo fmt --all -- --check" => Some(("cargo", &["fmt", "--all", "--", "--check"])),
-        "cargo test --locked" => Some(("cargo", &["test", "--locked"])),
-        "cargo test --workspace --locked" => Some(("cargo", &["test", "--workspace", "--locked"])),
-        "go test ./..." => Some(("go", &["test", "./..."])),
-        "dart analyze" => Some(("dart", &["analyze"])),
-        #[cfg(unix)]
-        "flutter test" => Some(("flutter", &["test"])),
-        "python -m pytest" => Some(("python", &["-m", "pytest"])),
-        "python -m unittest" => Some(("python", &["-m", "unittest"])),
-        "python3 -m pytest" => Some(("python3", &["-m", "pytest"])),
-        "pytest" => Some(("pytest", &[])),
-        "git status --short" => Some(("git", &["status", "--short"])),
-        "git diff --check" => Some(("git", &["diff", "--check"])),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -77,13 +103,10 @@ mod tests {
             assert!(is_project_check(candidate), "{candidate}");
             assert!(direct_command(candidate).is_some(), "{candidate}");
         }
-        #[cfg(unix)]
-        {
-            assert!(is_project_check("flutter test"));
-            assert!(direct_command("flutter test").is_some());
+        for &command in PROJECT_CHECKS {
+            assert!(direct_command(command).is_some());
+            assert!(!is_project_check(&format!("{command} && echo extra")));
         }
-        #[cfg(not(unix))]
-        assert!(!is_project_check("flutter test"));
     }
 
     #[test]
@@ -102,7 +125,7 @@ mod tests {
             "cargo test\r\necho x",
             "cargo test --manifest-path ../Cargo.toml",
             "CARGO_TARGET_DIR=../target cargo test",
-            "npm test",
+            "npm test -- --watch",
             "npm.cmd test",
             "flutter.bat test",
             "flutter.cmd test",

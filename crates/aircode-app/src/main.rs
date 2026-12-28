@@ -2,6 +2,9 @@
 
 use std::{io::Write, path::PathBuf};
 
+#[cfg(target_os = "linux")]
+mod display;
+
 fn crash_log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_STATE_HOME"))
@@ -42,5 +45,10 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = display::prepare() {
+        eprintln!("AIRcode: {error}");
+        std::process::exit(1);
+    }
     aircode_ui::run();
 }

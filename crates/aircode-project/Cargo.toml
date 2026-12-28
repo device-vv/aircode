@@ -6,4 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aircode-core.workspace = true
 notify = "8.2.0"

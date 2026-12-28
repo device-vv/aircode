@@ -34,6 +34,98 @@ pub fn system_is_russian() -> bool {
 
 pub fn tr(language: Language, key: &'static str) -> &'static str {
     match (language, key) {
+        (Language::English, "assistant_name") => "Assistant",
+        (Language::Russian, "assistant_name") => "Ассистент",
+        (Language::English, "project_js") => "JavaScript project",
+        (Language::Russian, "project_js") => "Проект JavaScript",
+        (Language::English, "project_ts") => "TypeScript project",
+        (Language::Russian, "project_ts") => "Проект TypeScript",
+        (Language::English, "project_go") => "Go project",
+        (Language::Russian, "project_go") => "Проект Go",
+        (Language::English, "project_java") => "Java / JVM project",
+        (Language::Russian, "project_java") => "Проект Java / JVM",
+        (Language::English, "project_kotlin") => "Gradle Kotlin DSL project",
+        (Language::Russian, "project_kotlin") => "Проект Gradle Kotlin DSL",
+        (Language::English, "project_swift") => "Swift project",
+        (Language::Russian, "project_swift") => "Проект Swift",
+        (Language::English, "project_cmake") => "CMake project",
+        (Language::Russian, "project_cmake") => "Проект CMake",
+        (Language::English, "project_php") => "PHP project",
+        (Language::Russian, "project_php") => "Проект PHP",
+        (Language::English, "project_ruby") => "Ruby project",
+        (Language::Russian, "project_ruby") => "Проект Ruby",
+        (Language::English, "project_dotnet") => ".NET project",
+        (Language::Russian, "project_dotnet") => "Проект .NET",
+        (Language::English, "find") => "Find",
+        (Language::Russian, "find") => "Найти",
+        (Language::English, "replace") => "Replace",
+        (Language::Russian, "replace") => "Заменить",
+        (Language::English, "replace_all") => "All",
+        (Language::Russian, "replace_all") => "Все",
+        (Language::English, "goto_line") => "Go to line",
+        (Language::Russian, "goto_line") => "К строке",
+        (Language::English, "find_definition") => "Definition in this file",
+        (Language::Russian, "find_definition") => "Определение в файле",
+        (Language::English, "next_error") => "Next syntax error",
+        (Language::Russian, "next_error") => "Следующая ошибка синтаксиса",
+        (Language::English, "no_syntax_error") => "No syntax errors found by the parser",
+        (Language::Russian, "no_syntax_error") => "Парсер не нашёл ошибок синтаксиса",
+        (Language::English, "no_definition") => "No matching definition in this file",
+        (Language::Russian, "no_definition") => "Определение в файле не найдено",
+        (Language::English, "no_matches") => "No matches",
+        (Language::Russian, "no_matches") => "Нет совпадений",
+        (Language::English, "line_hint") => "Line or line:column",
+        (Language::Russian, "line_hint") => "Строка или строка:столбец",
+        (Language::English, "too_large") => "Result exceeds 16 MiB",
+        (Language::Russian, "too_large") => "Результат больше 16 МиБ",
+        (Language::English, "unattended") => "Unattended",
+        (Language::Russian, "unattended") => "Без запросов",
+        (Language::English, "unattended_active") => "Unattended ✓",
+        (Language::Russian, "unattended_active") => "Без запросов ✓",
+        (Language::English, "external_agents") => "CLI agents",
+        (Language::Russian, "external_agents") => "Агенты CLI",
+        (Language::English, "launch_agent") => "+ Agent",
+        (Language::Russian, "launch_agent") => "+ Агент",
+        (Language::English, "end_session") => "End session",
+        (Language::Russian, "end_session") => "Завершить",
+        (Language::English, "choose_agent") => "Choose executable…",
+        (Language::Russian, "choose_agent") => "Выбрать программу…",
+        (Language::English, "agent_info") => {
+            "Starts in the project folder. External clients use their own accounts and permissions. Only run trusted programs."
+        }
+        (Language::Russian, "agent_info") => {
+            "Запуск в папке проекта. У внешних клиентов свои аккаунты и разрешения. Выбирайте только доверенные программы."
+        }
+        (Language::English, "agent_missing") => "Not found",
+        (Language::Russian, "agent_missing") => "Не найден",
+        (Language::English, "agent_invalid") => "Choose an executable outside the project",
+        (Language::Russian, "agent_invalid") => "Выберите исполняемый файл вне проекта",
+        (Language::English, "agent_scan") => "Looking for installed clients…",
+        (Language::Russian, "agent_scan") => "Поиск установленных клиентов…",
+        (Language::English, "disk_changed") => "File changed on disk",
+        (Language::Russian, "disk_changed") => "Файл изменился на диске",
+        (Language::English, "disk_missing") => "File removed from disk",
+        (Language::Russian, "disk_missing") => "Файл удалён с диска",
+        (Language::English, "disk_help") => {
+            "Your edits are still in this tab. Save a copy to keep both versions or replace the disk version with your edits."
+        }
+        (Language::Russian, "disk_help") => {
+            "Ваши правки остались во вкладке. Сохраните копию, чтобы оставить обе версии, или замените файл на диске своими правками."
+        }
+        (Language::English, "disk_replace") => "Overwrite",
+        (Language::Russian, "disk_replace") => "Перезаписать",
+        (Language::English, "disk_restore") => "Recreate",
+        (Language::Russian, "disk_restore") => "Создать заново",
+        (Language::English, "disk_copy") => "Save a copy…",
+        (Language::Russian, "disk_copy") => "Сохранить копию…",
+        (Language::English, "disk_load") => "Use disk version",
+        (Language::Russian, "disk_load") => "Взять с диска",
+        (Language::English, "file_updated") => "Reloaded",
+        (Language::Russian, "file_updated") => "Обновлён файл",
+        (Language::English, "file_saved") => "Saved",
+        (Language::Russian, "file_saved") => "Сохранён файл",
+        (Language::English, "context_excluded") => "File excluded from AI context",
+        (Language::Russian, "context_excluded") => "Файл исключён из контекста ИИ",
         (Language::English, "open") => "Open",
         (Language::English, "menu") => "Menu",
         (Language::English, "save") => "Save",
@@ -61,10 +153,10 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "current_document") => "Current document",
         (Language::English, "native_chat") => "Native AI chat",
         (Language::English, "chat_hint") => {
-            "Choose Kimi Code and k3.1-pro, save your membership API key, then send a message. Your document is included only when context is enabled."
+            "Describe your task below. Open a project folder for file edits and checks, or launch a CLI agent in its own terminal."
         }
         (Language::English, "chat_security") => {
-            "No CLI, no browser proxy, no keys in settings files."
+            "Configure the model and inline completion in settings."
         }
         (Language::English, "chat_placeholder") => "Ask about your code...",
         (Language::English, "context_on") => "Document context: on",
@@ -221,10 +313,10 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "auto_active") => "Auto run ✓",
         (Language::Russian, "auto_active") => "Автономно ✓",
         (Language::English, "auto_warning") => {
-            "Only for trusted projects and providers. The agent can edit files and run checks with your permissions until you switch projects or close the app. Requests may incur charges."
+            "Trusted projects only. Edits and checks run with your rights. Requests may cost money. Unattended mode skips actions needing approval until you switch projects or providers."
         }
         (Language::Russian, "auto_warning") => {
-            "Только для доверенного проекта и провайдера. Агент сам меняет файлы и запускает проверки с вашими правами до смены проекта или закрытия приложения. Запросы могут быть платными."
+            "Только для доверенных проектов. Правки и проверки с вашими правами. Запросы могут быть платными. «Без запросов» пропускает спорные действия до смены проекта или провайдера."
         }
         (Language::English, "auto_tool") => "Running tool · {} s",
         (Language::Russian, "auto_tool") => "Выполняю действие · {} с",
@@ -319,8 +411,9 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::English, "remove_profile") => "Remove",
         (Language::English, "sandbox_error") => "Cannot initialize project sandbox",
         (Language::English, "command_palette") => "Select a command",
-        (Language::English, "palette_filter") => "Type a command...",
-        (Language::English, "no_commands") => "No matching commands",
+        (Language::English, "palette_filter") => "Find a command or project file…",
+        (Language::English, "no_commands") => "No matching commands or files",
+        (Language::English, "index_partial") => "Some project paths were skipped",
         (Language::English, "palette_open") => "File: open",
         (Language::English, "palette_save") => "File: save",
         (Language::English, "palette_new_chat") => "AI: new chat",
@@ -366,10 +459,10 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "current_document") => "Текущий документ",
         (Language::Russian, "native_chat") => "Встроенный ИИ-чат",
         (Language::Russian, "chat_hint") => {
-            "Выберите Kimi Code и k3.1-pro, сохраните ключ подписки и отправьте сообщение. Документ передаётся только при включённом контексте."
+            "Опишите задачу внизу. Откройте проект для правок и проверок или запустите CLI-агента в отдельном терминале."
         }
         (Language::Russian, "chat_security") => {
-            "Без CLI, браузерного прокси и ключей в файлах настроек."
+            "Модель и автодополнение можно выбрать в настройках."
         }
         (Language::Russian, "chat_placeholder") => "Спросите о коде...",
         (Language::Russian, "context_on") => "Контекст документа: вкл.",
@@ -552,8 +645,9 @@ pub fn tr(language: Language, key: &'static str) -> &'static str {
         (Language::Russian, "remove_profile") => "Удалить",
         (Language::Russian, "sandbox_error") => "Не удалось настроить защищённую область проекта",
         (Language::Russian, "command_palette") => "Выберите команду",
-        (Language::Russian, "palette_filter") => "Введите команду...",
-        (Language::Russian, "no_commands") => "Нет подходящих команд",
+        (Language::Russian, "palette_filter") => "Найти команду или файл проекта…",
+        (Language::Russian, "no_commands") => "Команды и файлы не найдены",
+        (Language::Russian, "index_partial") => "Часть путей проекта пропущена",
         (Language::Russian, "palette_open") => "Файл: открыть",
         (Language::Russian, "palette_save") => "Файл: сохранить",
         (Language::Russian, "palette_new_chat") => "ИИ: новый чат",

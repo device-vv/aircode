@@ -39,6 +39,7 @@ actions!(
         InsertNewline,
         InsertTab,
         DismissCompletion,
+        RequestCompletion,
         ShowCharacterPalette,
     ]
 );
@@ -68,12 +69,14 @@ pub fn register_actions(cx: &mut App) {
         KeyBinding::new("enter", InsertNewline, Some("Document")),
         KeyBinding::new("tab", InsertTab, Some("Document")),
         KeyBinding::new("escape", DismissCompletion, Some("Document")),
+        KeyBinding::new("ctrl-space", RequestCompletion, Some("Document")),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("Document")),
     ]);
 }
 
 pub(crate) const LINE_HEIGHT: f32 = 22.0;
 const TEXT_PADDING: f32 = 24.0;
+const ASYNC_PARSE_BYTES: usize = 48 * 1024;
 
 pub struct DocumentView {
     document: Document,
@@ -86,19 +89,21 @@ pub struct DocumentView {
     is_selecting: bool,
     context_menu_open: bool,
     syntax: Option<SyntaxHighlighter>,
+    parse_job: Option<gpui::Task<()>>,
+    parse_generation: u64,
     scroll_handle: ScrollHandle,
     read_only: bool,
     reveal_cursor: bool,
     max_line_columns: usize,
     last_scale_factor: f32,
     revision: u64,
+    // Independent of cursor moves and completion cancellation. Latest disk read wins.
+    sync_generation: u64,
     completion: Option<(u64, usize, String)>,
     completion_engine: Option<CompletionEngine>,
     completion_cancel: Option<CancellationToken>,
     completion_failed: bool,
     completion_generation: u64,
-    completion_refresh: bool,
-    completion_focus: Option<gpui::Subscription>,
     completion_blur: Option<gpui::Subscription>,
 }
 
@@ -112,7 +117,7 @@ pub(crate) struct CompletionEngine {
 impl DocumentView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            document: Document::from_text("// Open a file or start typing here.\n"),
+            document: Document::new(),
             language: UiLanguage::English,
             focus_handle: cx.focus_handle(),
             selection_reversed: false,
@@ -122,19 +127,20 @@ impl DocumentView {
             is_selecting: false,
             context_menu_open: false,
             syntax: None,
+            parse_job: None,
+            parse_generation: 0,
             scroll_handle: ScrollHandle::new(),
             read_only: false,
             reveal_cursor: false,
             max_line_columns: 40,
             last_scale_factor: 0.0,
             revision: 0,
+            sync_generation: 0,
             completion: None,
             completion_engine: None,
             completion_cancel: None,
             completion_failed: false,
             completion_generation: 0,
-            completion_refresh: false,
-            completion_focus: None,
             completion_blur: None,
         }
     }
@@ -160,7 +166,6 @@ impl DocumentView {
         self.cancel_completion();
         self.completion_engine = engine;
         self.completion_failed = false;
-        self.completion_refresh = self.completion_engine.is_some();
     }
 
     pub(crate) fn completion_failed(&self) -> bool {
@@ -176,17 +181,9 @@ impl DocumentView {
     }
 
     fn watch_completion_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.completion_focus.is_none() {
-            let focus = self.focus_handle.clone();
-            self.completion_focus = Some(cx.on_focus(&focus, window, |view, _, cx| {
-                view.completion_refresh = true;
-                cx.notify();
-            }));
-        }
         if self.completion_blur.is_none() {
             let focus = self.focus_handle.clone();
             self.completion_blur = Some(cx.on_blur(&focus, window, |view, _, cx| {
-                view.completion_refresh = false;
                 view.revision = view.revision.wrapping_add(1);
                 view.cancel_completion();
                 cx.notify();
@@ -197,7 +194,6 @@ impl DocumentView {
     fn schedule_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_completion_focus(window, cx);
         self.cancel_completion();
-        self.completion_refresh = false;
         let Some(engine) = self.completion_engine.clone() else {
             return;
         };
@@ -293,14 +289,49 @@ impl DocumentView {
         &self.document
     }
 
-    pub fn document_mut(&mut self) -> &mut Document {
+    pub(crate) fn begin_disk_read(&mut self) -> u64 {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_generation
+    }
+
+    pub(crate) fn disk_read_current(&self, generation: u64) -> bool {
+        self.sync_generation == generation
+    }
+
+    fn invalidate_content(&mut self) {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn apply_external(&mut self, mut replacement: Document, cx: &mut Context<Self>) {
+        let mut cursor = self.cursor_offset().min(replacement.text().len());
+        while !replacement.text().is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        let _ = replacement.set_selection(cursor..cursor);
+        self.document = replacement;
+        self.invalidate_content();
+        self.cancel_completion();
+        self.last_layouts.clear();
+        self.last_bounds = None;
+        self.marked_range = None;
+        self.selection_reversed = false;
+        self.refresh_content_metrics();
+        self.refresh_syntax(cx);
+        cx.notify();
+    }
+
+    pub fn document_mut(&mut self) -> &mut Document {
+        self.invalidate_content();
         self.cancel_completion();
         &mut self.document
     }
 
     pub fn completion_context(&self) -> Option<(u64, usize, Vec<aircode_ai::ChatMessage>)> {
         let cursor = self.completion_cursor()?;
+        if self.document.text().is_empty() {
+            return None;
+        }
         let language = self
             .detected_language()
             .map_or("text", |language| language.label());
@@ -368,15 +399,72 @@ impl DocumentView {
         self.syntax.is_some()
     }
 
-    pub fn refresh_syntax(&mut self) {
-        self.syntax = self
-            .document
-            .path()
-            .and_then(Language::from_path)
-            .and_then(|language| SyntaxHighlighter::new(language).ok());
-        if let Some(syntax) = &mut self.syntax {
-            syntax.set_text(self.document.text());
+    pub(crate) fn navigation_target(&self, error: bool) -> Option<Range<usize>> {
+        let syntax = self.syntax.as_ref()?;
+        if error {
+            syntax.next_error(self.document.selection().start)
+        } else {
+            syntax.definition(self.document.text(), self.cursor_offset())
         }
+    }
+
+    pub fn refresh_syntax(&mut self, cx: &mut Context<Self>) {
+        self.parse_generation = self.parse_generation.wrapping_add(1);
+        self.syntax = None;
+        let Some(language) = self.detected_language() else {
+            return;
+        };
+        if self.document.text().len() < ASYNC_PARSE_BYTES {
+            self.syntax = SyntaxHighlighter::new(language).ok();
+            if let Some(syntax) = &mut self.syntax {
+                syntax.set_text(self.document.text())
+            }
+            return;
+        }
+        // At most one background parser per document. Coalesce edits while a
+        // parse is running. Stale ranges must never index a newer UTF-8 buffer.
+        if self.parse_job.is_some() {
+            return;
+        }
+        self.parse_job = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(90))
+                    .await;
+                let Ok(Some((generation, language, source))) = view.update(cx, |v, _| {
+                    let language = v.detected_language();
+                    if v.document.text().len() < ASYNC_PARSE_BYTES || language.is_none() {
+                        v.parse_job = None;
+                        return None;
+                    }
+                    Some((v.parse_generation, language?, v.document.text().to_owned()))
+                }) else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut syntax = SyntaxHighlighter::new(language).ok()?;
+                        syntax.set_text(&source);
+                        Some(syntax)
+                    })
+                    .await;
+                let again = view
+                    .update(cx, |v, cx| {
+                        if generation != v.parse_generation {
+                            return true;
+                        }
+                        v.syntax = result;
+                        v.parse_job = None;
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(crate) fn reload_clean(&mut self, cx: &mut Context<Self>) -> Result<bool, String> {
@@ -385,24 +473,24 @@ impl DocumentView {
             .reload_clean()
             .map_err(|error| error.to_string())?;
         if reloaded {
-            self.revision = self.revision.wrapping_add(1);
+            self.invalidate_content();
             self.cancel_completion();
             self.max_line_columns = max_line_columns(&self.document);
             self.last_layouts.clear();
             self.last_bounds = None;
-            self.refresh_syntax();
+            self.refresh_syntax(cx);
             cx.notify();
         }
         Ok(reloaded)
     }
 
     pub fn set_document(&mut self, mut document: Document, cx: &mut Context<Self>) {
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_content();
         self.cancel_completion();
         let _ = document.set_selection(0..0);
         self.max_line_columns = max_line_columns(&document);
         self.document = document;
-        self.refresh_syntax();
+        self.refresh_syntax(cx);
         self.marked_range = None;
         self.selection_reversed = false;
         self.last_layouts.clear();
@@ -426,6 +514,36 @@ impl DocumentView {
             self.document.selection().start
         } else {
             self.document.selection().end
+        }
+    }
+
+    pub(crate) fn reveal(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.move_to(range.start, cx);
+        if !range.is_empty() {
+            self.select_to(range.end, cx);
+        }
+    }
+
+    pub(crate) fn replace_match(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        if self.document.replace_range(range, replacement).is_ok() {
+            self.invalidate_content();
+            self.cancel_completion();
+            self.marked_range = None;
+            self.selection_reversed = false;
+            self.last_layouts.clear();
+            self.reveal_cursor = true;
+            self.refresh_content_metrics();
+            self.refresh_syntax(cx);
+            cx.notify();
         }
     }
 
@@ -585,16 +703,14 @@ impl DocumentView {
         if self.read_only {
             return;
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_content();
         self.cancel_completion();
         self.document.undo();
         self.marked_range = None;
         self.selection_reversed = false;
         self.reveal_cursor = true;
         self.refresh_content_metrics();
-        if let Some(syntax) = &mut self.syntax {
-            syntax.set_text(self.document.text());
-        }
+        self.refresh_syntax(cx);
         self.last_layouts.clear();
         cx.notify();
     }
@@ -603,16 +719,14 @@ impl DocumentView {
         if self.read_only {
             return;
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_content();
         self.cancel_completion();
         self.document.redo();
         self.marked_range = None;
         self.selection_reversed = false;
         self.reveal_cursor = true;
         self.refresh_content_metrics();
-        if let Some(syntax) = &mut self.syntax {
-            syntax.set_text(self.document.text());
-        }
+        self.refresh_syntax(cx);
         self.last_layouts.clear();
         cx.notify();
     }
@@ -938,18 +1052,39 @@ impl EntityInputHandler for DocumentView {
             range.start -= 1;
             range.end -= 1;
         }
-        let old_text = self.document.text().to_string();
+        let old_text = (self.syntax.is_some() && self.document.text().len() < ASYNC_PARSE_BYTES)
+            .then(|| self.document.text().to_owned());
+        let start_line = self.document.line_of_offset(range.start);
+        let single_line =
+            self.document.line_of_offset(range.end) == start_line && !new_text.contains('\n');
+        let old_width = single_line
+            .then(|| display_columns(&self.document.text()[self.document.line_range(start_line)]));
         if self.document.replace_range(range.clone(), new_text).is_ok() {
-            self.revision = self.revision.wrapping_add(1);
+            self.invalidate_content();
             self.completion = None;
-            if let Some(syntax) = &mut self.syntax {
+            if let Some(old_text) = old_text
+                && self.document.text().len() < ASYNC_PARSE_BYTES
+                && let Some(syntax) = &mut self.syntax
+            {
                 syntax.replace_range(&old_text, self.document.text(), range, new_text);
+            } else {
+                self.refresh_syntax(cx);
             }
             self.selection_reversed = false;
             self.marked_range = None;
             self.last_layouts.clear();
             self.reveal_cursor = true;
-            self.refresh_content_metrics();
+            if let Some(old) = old_width {
+                let width =
+                    display_columns(&self.document.text()[self.document.line_range(start_line)]);
+                if old == self.max_line_columns && width < old {
+                    self.refresh_content_metrics()
+                } else {
+                    self.max_line_columns = self.max_line_columns.max(width)
+                }
+            } else {
+                self.refresh_content_metrics()
+            }
             cx.notify();
             self.schedule_completion(window, cx);
         }
@@ -1396,7 +1531,7 @@ fn highlight_runs(input: &DocumentView, line_range: &Range<usize>, base: TextRun
         }
         runs.push(TextRun {
             len: end - start,
-            color: highlight_color(span.kind),
+            color: highlight_color(span.kind, base.color.l < 0.5),
             ..base.clone()
         });
         cursor = end;
@@ -1410,14 +1545,27 @@ fn highlight_runs(input: &DocumentView, line_range: &Range<usize>, base: TextRun
     if runs.is_empty() { vec![base] } else { runs }
 }
 
-fn highlight_color(kind: HighlightKind) -> gpui::Hsla {
+fn highlight_color(kind: HighlightKind, light: bool) -> gpui::Hsla {
+    if light {
+        return gpui::rgb(match kind {
+            HighlightKind::Keyword => 0x8436ac,
+            HighlightKind::String => 0x176b45,
+            HighlightKind::Comment => 0x5c697d,
+            HighlightKind::Number => 0x99520d,
+            HighlightKind::Function => 0x125cb8,
+            HighlightKind::Type => 0x006a70,
+            HighlightKind::Macro => 0xb82e50,
+            HighlightKind::Attribute => 0x964325,
+        })
+        .into();
+    }
     match kind {
         HighlightKind::Keyword => gpui::rgb(0xc678dd).into(),
         HighlightKind::String => gpui::rgb(0x78c6a3).into(),
-        HighlightKind::Comment => gpui::rgb(0x596275).into(),
+        HighlightKind::Comment => gpui::rgb(0x8996ab).into(),
         HighlightKind::Number => gpui::rgb(0xe5c07b).into(),
         HighlightKind::Function => gpui::rgb(0x61afef).into(),
-        HighlightKind::Type => gpui::rgb(0xe5c07b).into(),
+        HighlightKind::Type => gpui::rgb(0x72c9da).into(),
         HighlightKind::Macro => gpui::rgb(0xe06c75).into(),
         HighlightKind::Attribute => gpui::rgb(0xd19a66).into(),
     }
@@ -1441,14 +1589,14 @@ fn inline_completion_line(text: &str) -> Option<&str> {
 impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_completion_focus(window, cx);
-        if std::mem::take(&mut self.completion_refresh) {
-            self.schedule_completion(window, cx);
-        }
         div()
             .relative()
             .size_full()
             .id("document-editor-scroll")
             .key_context("Document")
+            .on_action(cx.listener(|view, _: &RequestCompletion, window, cx| {
+                view.schedule_completion(window, cx)
+            }))
             .track_focus(&self.focus_handle(cx))
             .track_scroll(&self.scroll_handle)
             .overflow_scroll()
@@ -1508,10 +1656,47 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn background_parsing_tracks_latest_document(cx: &mut gpui::TestAppContext) {
+        let file =
+            std::env::temp_dir().join(format!("aircode-background-{}.rs", std::process::id()));
+        std::fs::write(&file, "// привет\n".repeat(4600)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| DocumentView::new(cx));
+        view.update(cx, |v, cx| {
+            v.set_document(Document::open(&file).unwrap(), cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.replace_match(0..0, "fn foo() {}\n", cx));
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            assert!(v.syntax_highlighting_ready());
+            assert!(
+                v.syntax
+                    .as_ref()
+                    .unwrap()
+                    .spans_in_range(0..2)
+                    .any(|s| s.kind == HighlightKind::Keyword)
+            );
+            v.replace_match(0..0, "/* 🙂 */", cx);
+            v.set_document(Document::from_text("new file"), cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert!(v.syntax.is_none() && v.parse_job.is_none())
+        });
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[gpui::test]
     fn completion_accepts_only_current_revision_and_tab_is_undoable(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| DocumentView::new(cx));
         cx.update(|window, app| {
             view.update(app, |document, cx| {
+                assert!(document.completion_context().is_none());
                 document.set_document(Document::from_text("fn "), cx);
                 document.document_mut().set_selection(3..3).unwrap();
                 let (revision, cursor, _) = document.completion_context().unwrap();

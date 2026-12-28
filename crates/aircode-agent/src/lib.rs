@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use aircode_core::protected_name as protected;
 use serde_json::{Value, json};
 use similar::TextDiff;
 use tokio::{
@@ -17,7 +18,7 @@ use tokio::{
 mod output;
 mod project_checks;
 pub use output::{clear_command_logs, command_output_tool};
-pub use project_checks::is_project_check;
+pub use project_checks::{PROJECT_CHECKS, is_project_check};
 
 const DISCOVERY_LIMIT: usize = 500;
 const SEARCH_MATCH_LIMIT: usize = 100;
@@ -1152,26 +1153,6 @@ fn create_temporary_file(parent: &Path) -> Result<(fs::File, PathBuf), String> {
         }
     }
     Err("Could not create a temporary file".into())
-}
-
-fn protected(name: &str) -> bool {
-    let name = name.to_lowercase();
-    matches!(
-        name.as_str(),
-        ".git"
-            | ".env"
-            | ".venv"
-            | "target"
-            | "node_modules"
-            | "dist"
-            | "build"
-            | ".idea"
-            | ".vscode"
-    ) || name.starts_with(".env.")
-        || name.ends_with(".env")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.contains("credential")
 }
 
 fn truncate(text: &str, max: usize) -> String {

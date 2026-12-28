@@ -85,19 +85,63 @@ impl TerminalSnapshot {
     }
 }
 
+#[derive(Default)]
+struct Replies(Vec<u8>);
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        if self.0.len() > 1000 || second.is_some() {
+            return;
+        }
+        // Interactive clients probe the cursor on startup. Only answer
+        // well-defined requests, never echo arbitrary control sequences.
+        match (first, command, params) {
+            (None, 'n', [[6]]) => {
+                let (r, c) = screen.cursor_position();
+                self.0.extend_from_slice(
+                    format!("\x1b[{};{}R", r.saturating_add(1), c.saturating_add(1)).as_bytes(),
+                );
+            }
+            (None, 'n', [[5]]) => self.0.extend_from_slice(b"\x1b[0n"),
+            (None, 'c', [] | [[0]]) => self.0.extend_from_slice(b"\x1b[?1;2c"),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct Grid {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Replies>,
 }
 
 impl Grid {
     pub(crate) fn new(size: TerminalSize, scrollback_lines: usize) -> Self {
         Self {
-            parser: vt100::Parser::new(size.rows(), size.columns(), scrollback_lines),
+            parser: vt100::Parser::new_with_callbacks(
+                size.rows(),
+                size.columns(),
+                scrollback_lines,
+                Replies::default(),
+            ),
         }
     }
 
     pub(crate) fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+    }
+
+    pub(crate) fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.parser.callbacks_mut().0)
+    }
+
+    pub(crate) fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
     }
 
     pub(crate) fn resize(&mut self, size: TerminalSize) {
@@ -188,6 +232,19 @@ mod tests {
 
     fn size() -> TerminalSize {
         TerminalSize::new(6, 30).unwrap()
+    }
+
+    #[test]
+    fn interactive_probes_can_span_reads() {
+        let mut grid = Grid::new(TerminalSize::new(6, 30).unwrap(), 20);
+        grid.process(b"abc\x1b[6");
+        assert!(grid.take_replies().is_empty());
+        grid.process(b"n\x1b[5n\x1b[c\x1b[?2004h");
+        assert_eq!(grid.take_replies(), b"\x1b[1;4R\x1b[0n\x1b[?1;2c");
+        assert!(grid.bracketed_paste());
+        grid.process(b"\x1b[?2004l\x1b[123n");
+        assert!(!grid.bracketed_paste());
+        assert!(grid.take_replies().is_empty());
     }
 
     fn all_visible_text(snapshot: &TerminalSnapshot) -> String {

@@ -4,12 +4,14 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc as std_mpsc,
     },
 };
 
 mod autonomy;
 mod connection_trust;
+mod file_sync;
+mod harness;
+mod navigate;
 mod progress;
 mod task_panel;
 mod task_session;
@@ -95,6 +97,16 @@ fn project_kind_key(kind: ProjectKind) -> &'static str {
         ProjectKind::Python => "project_python",
         ProjectKind::Dart => "project_dart",
         ProjectKind::Flutter => "project_flutter",
+        ProjectKind::JavaScript => "project_js",
+        ProjectKind::TypeScript => "project_ts",
+        ProjectKind::Go => "project_go",
+        ProjectKind::Java => "project_java",
+        ProjectKind::Kotlin => "project_kotlin",
+        ProjectKind::Swift => "project_swift",
+        ProjectKind::CMake => "project_cmake",
+        ProjectKind::PHP => "project_php",
+        ProjectKind::Ruby => "project_ruby",
+        ProjectKind::Dotnet => "project_dotnet",
         ProjectKind::Unknown => "project_unknown",
     }
 }
@@ -374,6 +386,16 @@ actions!(
         CloseOverlay,
         NewChat,
         OpenFile,
+        OpenAgents,
+        FindText,
+        ReplaceText,
+        GoToLine,
+        NewSourceFile,
+        CloseFileTab,
+        NextFileTab,
+        PrevFileTab,
+        NextSyntaxError,
+        FindDefinition,
         SaveFile,
         SaveFileAs,
         SendMessage,
@@ -395,20 +417,30 @@ actions!(
 
 pub fn register_actions(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("escape", CloseOverlay, None),
-        KeyBinding::new("secondary-o", OpenFile, None),
-        KeyBinding::new("secondary-s", SaveFile, None),
-        KeyBinding::new("secondary-shift-s", SaveFileAs, None),
-        KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
-        KeyBinding::new("secondary-p", TogglePalette, None),
-        KeyBinding::new("secondary-shift-i", ToggleAi, None),
-        KeyBinding::new("secondary-shift-f", ToggleFocus, None),
-        KeyBinding::new("secondary-shift-t", ToggleTheme, None),
+        KeyBinding::new("escape", CloseOverlay, Some("!Terminal")),
+        KeyBinding::new("secondary-o", OpenFile, Some("!Terminal")),
+        KeyBinding::new("secondary-f", FindText, Some("!Terminal")),
+        KeyBinding::new("secondary-h", ReplaceText, Some("!Terminal")),
+        KeyBinding::new("secondary-g", GoToLine, Some("!Terminal")),
+        KeyBinding::new("secondary-n", NewSourceFile, Some("!Terminal")),
+        KeyBinding::new("secondary-w", CloseFileTab, Some("Document")),
+        KeyBinding::new("ctrl-tab", NextFileTab, Some("!Terminal")),
+        KeyBinding::new("ctrl-shift-tab", PrevFileTab, Some("!Terminal")),
+        KeyBinding::new("f8", NextSyntaxError, Some("Document")),
+        KeyBinding::new("f12", FindDefinition, Some("Document")),
+        KeyBinding::new("secondary-s", SaveFile, Some("!Terminal")),
+        KeyBinding::new("secondary-shift-s", SaveFileAs, Some("!Terminal")),
+        KeyBinding::new("ctrl-shift-s", SaveFileAs, Some("!Terminal")),
+        KeyBinding::new("secondary-p", TogglePalette, Some("!Terminal")),
+        KeyBinding::new("secondary-shift-i", ToggleAi, Some("!Terminal")),
+        KeyBinding::new("secondary-shift-f", ToggleFocus, Some("!Terminal")),
+        KeyBinding::new("secondary-shift-t", ToggleTheme, Some("!Terminal")),
         KeyBinding::new("secondary-shift-j", ToggleTerminal, None),
-        KeyBinding::new("secondary-shift-n", NewChat, None),
-        KeyBinding::new("secondary-,", ToggleSettings, None),
-        KeyBinding::new("ctrl-enter", SendMessage, None),
-        KeyBinding::new("secondary-enter", SendMessage, None),
+        KeyBinding::new("secondary-shift-n", NewChat, Some("!Terminal")),
+        KeyBinding::new("secondary-,", ToggleSettings, Some("!Terminal")),
+        KeyBinding::new("ctrl-enter", SendMessage, Some("!Terminal")),
+        KeyBinding::new("secondary-enter", SendMessage, Some("!Terminal")),
+        KeyBinding::new("secondary-shift-a", OpenAgents, None),
         KeyBinding::new("up", PaletteUp, Some("Palette")),
         KeyBinding::new("down", PaletteDown, Some("Palette")),
         KeyBinding::new("enter", PaletteConfirm, Some("Palette")),
@@ -419,6 +451,9 @@ pub fn register_actions(cx: &mut App) {
 }
 
 pub fn register_global_actions(workspace: Entity<Workspace>, cx: &mut App) {
+    navigate::register(&workspace, cx);
+    let view = workspace.clone();
+    cx.on_action(move |_: &OpenAgents, cx| view.update(cx, |ws, cx| ws.open_launcher(cx)));
     let view = workspace.clone();
     cx.on_action(move |_: &OpenFile, cx| {
         view.update(cx, |this, cx| this.open_file_dialog(cx));
@@ -679,13 +714,14 @@ fn request_history_with_summary(
 #[derive(Clone, Copy)]
 enum FocusTarget {
     Document,
+    Find,
     Terminal,
     Palette,
     Settings,
     Menu,
 }
 
-const PALETTE_COMMANDS: [(&str, &str, PaletteCommand); 8] = [
+const PALETTE_COMMANDS: [(&str, &str, PaletteCommand); 15] = [
     ("palette_open", "Ctrl O", PaletteCommand::Open),
     ("palette_save", "Ctrl S", PaletteCommand::Save),
     ("palette_new_chat", "Ctrl Shift N", PaletteCommand::NewChat),
@@ -694,6 +730,25 @@ const PALETTE_COMMANDS: [(&str, &str, PaletteCommand); 8] = [
     ("palette_ai", "Ctrl Shift I", PaletteCommand::Ai),
     ("palette_theme", "Ctrl Shift T", PaletteCommand::Theme),
     ("palette_terminal", "Ctrl Shift J", PaletteCommand::Terminal),
+    ("external_agents", "Ctrl Shift A", PaletteCommand::Agents),
+    (
+        "find",
+        "Ctrl F",
+        PaletteCommand::Search(navigate::Mode::Find),
+    ),
+    (
+        "replace",
+        "Ctrl H",
+        PaletteCommand::Search(navigate::Mode::Replace),
+    ),
+    (
+        "goto_line",
+        "Ctrl G",
+        PaletteCommand::Search(navigate::Mode::Line),
+    ),
+    ("find_definition", "F12", PaletteCommand::Definition),
+    ("next_error", "F8", PaletteCommand::SyntaxError),
+    ("new_file", "Ctrl N", PaletteCommand::NewFile),
 ];
 
 #[derive(Clone, Copy)]
@@ -706,6 +761,11 @@ enum PaletteCommand {
     Ai,
     Theme,
     Terminal,
+    Agents,
+    Search(navigate::Mode),
+    Definition,
+    SyntaxError,
+    NewFile,
 }
 
 const TOP_MENU_COMMANDS: [(&str, &str, MenuCommand); 4] = [
@@ -746,6 +806,7 @@ pub struct Workspace {
     offer_russian: bool,
     dialog_open: bool,
     pending_discard: Option<PendingDiscard>,
+    save_conflict: Option<file_sync::SaveConflict>,
     close_confirmation_open: bool,
     close_confirmed: bool,
     clear_history_confirmation_open: bool,
@@ -758,20 +819,28 @@ pub struct Workspace {
     window_width: f32,
     document: Entity<DocumentView>,
     terminal: Entity<TerminalView>,
+    agents: harness::Sessions,
+    parked_agents: HashMap<Option<PathBuf>, harness::Sessions>,
+    launcher: Option<harness::Launcher>,
+    launch_after_open: bool,
     terminal_visible: bool,
     terminal_height: f32,
     tabs: Vec<Entity<DocumentView>>,
     tab_scroll: ScrollHandle,
     project: Option<Project>,
     project_watcher: Option<RecommendedWatcher>,
-    project_events: Option<std_mpsc::Receiver<()>>,
+    project_events: Option<aircode_project::ProjectEvents>,
+    project_event_task: Option<gpui::Task<()>>,
     chat_input: Entity<TextInput>,
     profile_alias_input: Entity<TextInput>,
     api_key_input: Entity<TextInput>,
     base_url_input: Entity<TextInput>,
     model_input: Entity<TextInput>,
     palette_input: Entity<TextInput>,
+    search: navigate::Search,
     palette_selected: usize,
+    palette_scroll: ScrollHandle,
+    quick_files: Option<navigate::FileIndex>,
     pending_focus: Option<FocusTarget>,
     overlay_return_focus: Option<FocusHandle>,
     overlay_was_open: bool,
@@ -904,6 +973,13 @@ impl Workspace {
         let model_input = cx.new(|cx| TextInput::new(tr(language, "model_id"), cx));
         model_input.update(cx, |input, _| input.set_language(language));
         let palette_input = cx.new(|cx| TextInput::new(tr(language, "palette_filter"), cx));
+        let search = navigate::Search::new(language, cx);
+        cx.observe(&palette_input, |this, _, cx| {
+            this.palette_selected = 0;
+            this.palette_scroll.scroll_to_item(0);
+            cx.notify();
+        })
+        .detach();
         let terminal = cx.new(|cx| TerminalView::new(language, cx));
         palette_input.update(cx, |input, _| input.set_language(language));
         base_url_input.update(cx, |input, cx| {
@@ -928,6 +1004,7 @@ impl Workspace {
             offer_russian,
             dialog_open: false,
             pending_discard: None,
+            save_conflict: None,
             close_confirmation_open: false,
             close_confirmed: false,
             clear_history_confirmation_open: false,
@@ -942,18 +1019,26 @@ impl Workspace {
             tab_scroll: ScrollHandle::new(),
             document,
             terminal,
+            agents: Default::default(),
+            parked_agents: HashMap::new(),
+            launcher: None,
+            launch_after_open: false,
             terminal_visible: false,
             terminal_height: 240.0,
             project: None,
             project_watcher: None,
             project_events: None,
+            project_event_task: None,
             chat_input,
             profile_alias_input,
             api_key_input,
             base_url_input,
             model_input,
             palette_input,
+            search,
             palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            quick_files: None,
             pending_focus: None,
             overlay_return_focus: None,
             overlay_was_open: false,
@@ -1009,15 +1094,18 @@ impl Workspace {
 
     fn overlay_open(&self) -> bool {
         self.settings_open
+            || self.launcher.is_some()
             || self.menu_open
             || self.state.palette_open
             || self.pending_tool.is_some()
             || self.pending_discard.is_some()
+            || self.save_conflict.is_some()
             || self.close_confirmation_open
             || self.clear_history_confirmation_open
     }
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.launcher = None;
         if self.state.palette_open {
             self.close_overlays(cx);
             return;
@@ -1025,6 +1113,7 @@ impl Workspace {
         self.settings_open = false;
         self.menu_open = false;
         self.state.toggle_palette();
+        self.index_project_files(cx);
         self.palette_selected = 0;
         self.palette_input.update(cx, |input, cx| input.clear(cx));
         self.pending_focus = Some(FocusTarget::Palette);
@@ -1038,8 +1127,10 @@ impl Workspace {
                 .project
                 .as_ref()
                 .map(|project| project.root().to_path_buf());
-            self.terminal
-                .update(cx, |terminal, cx| terminal.start(root, cx));
+            if self.agents.active.is_none() {
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.start(root, cx));
+            }
             if !self.overlay_open() {
                 self.pending_focus = Some(FocusTarget::Terminal);
             }
@@ -1055,8 +1146,17 @@ impl Workspace {
             .project
             .as_ref()
             .map(|project| project.root().to_path_buf());
-        self.terminal
-            .update(cx, |terminal, cx| terminal.start(root, cx));
+        let program = self.agents.current().map(|session| session.path.clone());
+        if let (Some(path), Some(root)) = (&program, &root)
+            && harness::executable(path, root).is_none()
+        {
+            self.status = self.tr("agent_invalid").into();
+            cx.notify();
+            return;
+        }
+        self.visible_terminal().update(cx, |terminal, cx| {
+            terminal.start_program(root, program.as_deref(), cx)
+        });
         if !self.overlay_open() {
             self.pending_focus = Some(FocusTarget::Terminal);
         }
@@ -1072,6 +1172,7 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.launcher = None;
         self.state.close_palette();
         self.menu_open = false;
         self.settings_open = true;
@@ -1080,8 +1181,17 @@ impl Workspace {
     }
 
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        if !self.overlay_open() && self.search.mode.is_some() {
+            self.close_search(cx);
+            return;
+        }
+        self.launcher = None;
         if self.pending_trust.is_some() {
             self.respond_trust(false, cx);
+            return;
+        }
+        if self.save_conflict.take().is_some() {
+            cx.notify();
             return;
         }
         if self.pending_tool.is_some() {
@@ -1154,19 +1264,24 @@ impl Workspace {
     }
 
     fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.filtered_commands(cx).len();
+        let count = self.filtered_commands(cx).len() + self.matching_files(cx).len();
         if count > 0 {
             self.palette_selected =
                 (self.palette_selected as isize + delta).rem_euclid(count as isize) as usize;
+            self.palette_scroll.scroll_to_item(self.palette_selected);
         }
         cx.notify();
     }
 
     fn confirm_palette(&mut self, cx: &mut Context<Self>) {
         let matches = self.filtered_commands(cx);
-        if let Some(index) = matches.get(self.palette_selected.min(matches.len().saturating_sub(1)))
-        {
+        if let Some(index) = matches.get(self.palette_selected) {
             self.execute_palette_command(PALETTE_COMMANDS[*index].2, cx);
+        } else if let Some(path) = self
+            .matching_files(cx)
+            .get(self.palette_selected.saturating_sub(matches.len()))
+        {
+            self.quick_open((*path).to_owned(), cx);
         }
     }
 
@@ -1338,7 +1453,7 @@ impl Workspace {
         .detach();
     }
 
-    fn open_document_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn open_document_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let task = cx.background_executor().spawn(async move {
             let canonical = std::fs::canonicalize(&path).unwrap_or(path);
             Document::open(&canonical).map(|document| (canonical, document))
@@ -1413,10 +1528,14 @@ impl Workspace {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.dialog_open = false;
+                let launch = std::mem::take(&mut this.launch_after_open);
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
                             this.open_project_path(path, cx);
+                            if launch && this.project.is_some() {
+                                this.open_launcher(cx);
+                            }
                         }
                     }
                     Ok(Err(error)) => this.status = error.to_string(),
@@ -1715,6 +1834,10 @@ impl Workspace {
                 let next = Some(project.root().to_path_buf());
                 let mut history_error = None;
                 if previous != next {
+                    self.quick_files = None;
+                    for tab in &self.tabs {
+                        tab.update(cx, |view, _| view.configure_completion(None));
+                    }
                     self.clear_history_confirmation_open = false;
                     self.invalidate_summary();
                     if self.streaming
@@ -1736,6 +1859,10 @@ impl Workspace {
                     );
                     self.project_terminals
                         .insert(previous.clone(), self.terminal.clone());
+                    self.launcher = None;
+                    self.parked_agents
+                        .insert(previous.clone(), std::mem::take(&mut self.agents));
+                    self.agents = self.parked_agents.remove(&next).unwrap_or_default();
                     let session = if let Some(session) = self.project_chats.remove(&next) {
                         session
                     } else {
@@ -1793,6 +1920,7 @@ impl Workspace {
                 self.terminal
                     .update(cx, |terminal, cx| terminal.start(next, cx));
                 self.project_watcher = None;
+                self.project_event_task = None;
                 self.project_events = None;
                 if let Some(project) = &self.project {
                     match project.watch() {
@@ -1821,7 +1949,7 @@ impl Workspace {
     }
 
     fn watch_project_events(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+        self.project_event_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
@@ -1833,21 +1961,24 @@ impl Workspace {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn refresh_project_events(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        if let Some(receiver) = &self.project_events {
-            while receiver.try_recv().is_ok() {
-                changed = true;
-            }
-        }
-        if changed && !self.dialog_open {
+        if !self.dialog_open
+            && let Some(changes) = self
+                .project_events
+                .as_ref()
+                .and_then(|events| events.take())
+        {
             if let Some(project) = &mut self.project {
                 project.refresh();
             }
+            self.quick_files = None;
+            if self.state.palette_open {
+                self.index_project_files(cx);
+            }
+            self.sync_project_tabs(Some(changes), cx);
             cx.notify();
         }
         self.project_events.is_some()
@@ -1865,6 +1996,9 @@ impl Workspace {
     }
 
     fn save_document(&mut self, force_dialog: bool, cx: &mut Context<Self>) {
+        if self.save_conflict.is_some() || self.pending_trust.is_some() || self.dialog_open {
+            return;
+        }
         let document = self.document.read(cx).document();
         let path = document.path().map(|path| path.to_path_buf());
         if force_dialog || path.is_none() {
@@ -1947,19 +2081,15 @@ impl Workspace {
             }
         });
         if result.is_ok() && save_as {
-            target.update(cx, |view, _| view.refresh_syntax());
+            target.update(cx, |view, cx| view.refresh_syntax(cx));
         }
-        self.status = match result {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(error) => error.to_string(),
-        };
-        if let Some(project) = &mut self.project {
-            project.refresh();
-        }
-        cx.notify();
+        self.finish_save(target, &path, result, cx);
     }
 
     pub fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.save_conflict.is_some() || self.dialog_open {
+            return false;
+        }
         if self.close_confirmed
             || !self
                 .tabs
@@ -2350,6 +2480,7 @@ impl Workspace {
             input.set_language(language);
             input.set_placeholder(tr(language, "model_id"));
         });
+        self.search.set_language(language, cx);
         self.palette_input.update(cx, |input, _| {
             input.set_language(language);
             input.set_placeholder(tr(language, "palette_filter"));
@@ -2532,6 +2663,7 @@ impl Workspace {
         let mut task_text = task.task.clone();
         let document = self.document.read(cx).document();
         if self.settings.include_document
+            && self.editor_context_allowed(cx)
             && let Some(path) = document.path().filter(|path| path.starts_with(&root))
         {
             let source = if document.selection().is_empty() {
@@ -2704,6 +2836,15 @@ impl Workspace {
         cx.notify();
     }
 
+    fn editor_context_allowed(&self, cx: &App) -> bool {
+        let document = self.document.read(cx).document();
+        let root = self.project.as_ref().map(Project::root);
+        match document.path() {
+            Some(path) => aircode_core::allows_editor_context(path, root),
+            None => root.is_none(),
+        }
+    }
+
     fn start_legacy_message(&mut self, message: String, cx: &mut Context<Self>) {
         self.team_queue = None;
         self.current_speaker.clear();
@@ -2724,7 +2865,10 @@ impl Workspace {
         let mut request_messages = request_history_with_summary(&self.chat, self.history.as_ref());
         let document = self.document.read(cx).document();
         let mut outbound = message.clone();
-        if self.settings.include_document && !document.text().trim().is_empty() {
+        if self.settings.include_document
+            && self.editor_context_allowed(cx)
+            && !document.text().trim().is_empty()
+        {
             let source = if document.selection().is_empty() {
                 document.text()
             } else {
@@ -3162,6 +3306,10 @@ impl Workspace {
                     arguments: call.arguments.clone(),
                 };
                 if self.needs_approval(&action, &call, cx) {
+                    if self.unattended() {
+                        self.skip_restricted(&call, cx);
+                        return;
+                    }
                     self.prepare_agent_activity(&call, AgentActivityState::Proposed);
                     let diff = self.tool_diff(&call);
                     self.pending_tool = Some((call, diff));
@@ -3369,7 +3517,11 @@ impl Workspace {
 
     fn permission_label(&self) -> &'static str {
         if self.autonomy.enabled {
-            return self.tr("auto_active");
+            return self.tr(if self.autonomy.unattended {
+                "unattended_active"
+            } else {
+                "auto_active"
+            });
         }
         match self.permission {
             PermissionMode::AskEvery => self.tr("ask_all"),
@@ -3487,6 +3639,7 @@ impl Workspace {
     }
 
     fn provider_changed(&mut self, cx: &mut Context<Self>) {
+        self.autonomy = Default::default();
         self.invalidate_summary();
         if self.streaming
             || self.pending_tool.is_some()
@@ -3665,7 +3818,28 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.surface)
-            .child(div().flex_none().child(logo(theme)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(logo(theme))
+                    .child(
+                        div()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                self.project
+                                    .as_ref()
+                                    .and_then(|p| p.root().file_name())
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "AIRcode".to_owned()),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .id("command-palette-button")
@@ -3693,7 +3867,14 @@ impl Workspace {
                             .truncate()
                             .child(self.tr("commands")),
                     )
-                    .child(keycap("Ctrl P", theme)),
+                    .child(keycap(
+                        if cfg!(target_os = "macos") {
+                            "⌘ P"
+                        } else {
+                            "Ctrl P"
+                        },
+                        theme,
+                    )),
             )
             .child(
                 div()
@@ -3756,7 +3937,7 @@ impl Workspace {
             .bg(theme.surface)
             .child(
                 action_button(
-                    "PR",
+                    "▤",
                     "project-button",
                     self.state.navigation_visible(),
                     theme,
@@ -3773,6 +3954,10 @@ impl Workspace {
                         cx.notify();
                     }),
                 ),
+            )
+            .child(
+                action_button(">_", "rail-agents", self.launcher.is_some(), theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
             )
             .child(div().flex_1())
             .child(
@@ -3909,7 +4094,14 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.surface)
-            .child(panel_title(self.tr("project"), self.tr("files"), theme))
+            .child(panel_title(
+                self.tr("project"),
+                self.project
+                    .as_ref()
+                    .map(|p| self.tr(project_kind_key(p.kind())))
+                    .unwrap_or_else(|| self.tr("files")),
+                theme,
+            ))
             .when(self.project.is_some(), |this| {
                 this.child(
                     div().px_3().pt_2().child(
@@ -3983,7 +4175,7 @@ impl Workspace {
                                     .text_xs()
                                     .text_color(if is_dir { theme.accent } else { theme.faint })
                                     .child(if is_dir {
-                                        if expanded { "v" } else { ">" }
+                                        if expanded { "⌄" } else { "›" }
                                     } else {
                                         "·"
                                     }),
@@ -4058,7 +4250,8 @@ impl Workspace {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_restart = self.terminal.read(cx).can_restart();
+        let terminal = self.visible_terminal();
+        let can_restart = terminal.read(cx).can_restart();
         div()
             .debug_selector(|| "qa-terminal_panel".to_owned())
             .flex()
@@ -4080,16 +4273,17 @@ impl Workspace {
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.surface)
+                    .child(self.session_tabs(theme, cx))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted)
-                            .child(self.tr("terminal")),
+                        action_button(self.tr("launch_agent"), "launch-agent", true, theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
                     )
+                    .when(self.agents.active.is_some(), |bar| {
+                        bar.child(
+                            action_button(self.tr("end_session"), "close-agent", false, theme)
+                                .on_click(cx.listener(|this, _, _, cx| this.close_agent(cx))),
+                        )
+                    })
                     .when(can_restart, |this| {
                         this.child(
                             action_button(
@@ -4106,13 +4300,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .child(self.terminal.clone()),
-            )
+            .child(div().flex_1().min_h(px(0.0)).min_w(px(0.0)).child(terminal))
     }
 
     fn editor(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4245,6 +4433,9 @@ impl Workspace {
                     .bg(theme.surface)
                     .children(tabs),
             )
+            .when_some(self.search.mode, |panel, mode| {
+                panel.child(self.search_bar(mode, theme, cx))
+            })
             .when(self.activity.state != AgentActivityState::Idle, |this| {
                 this.child(self.agent_activity_bar(theme))
             })
@@ -4534,7 +4725,7 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("AIR assistant"),
+                            .child(self.tr("assistant_name")),
                     )
                     .child(badge(
                         if self.streaming {
@@ -4558,7 +4749,30 @@ impl Workspace {
                     .p_2()
                     .overflow_y_scroll()
                     .when(self.chat.is_empty(), |this| {
-                        this.child(empty_chat(theme, self.language))
+                        this.child(empty_chat(theme, self.language)).child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    action_button(
+                                        self.tr("external_agents"),
+                                        "welcome-cli",
+                                        true,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
+                                )
+                                .child(
+                                    action_button(
+                                        self.tr("settings"),
+                                        "welcome-settings",
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                                ),
+                        )
                     })
                     .children({
                         let last = self.chat.len().saturating_sub(1);
@@ -4656,7 +4870,9 @@ impl Workspace {
                                     .whitespace_normal()
                                     .text_xs()
                                     .text_color(theme.faint)
-                                    .child(if self.settings.include_document {
+                                    .child(if !self.editor_context_allowed(cx) {
+                                        self.tr("context_excluded")
+                                    } else if self.settings.include_document {
                                         self.tr("context_on")
                                     } else {
                                         self.tr("context_off")
@@ -5882,7 +6098,10 @@ impl Workspace {
 
     fn command_palette(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.filtered_commands(cx);
-        let selected = self.palette_selected.min(matches.len().saturating_sub(1));
+        let files = self.matching_files(cx);
+        let selected = self
+            .palette_selected
+            .min((matches.len() + files.len()).saturating_sub(1));
         div()
             .debug_selector(|| "qa-command_palette".to_string())
             .id("command-palette")
@@ -5902,7 +6121,7 @@ impl Workspace {
             .mx_auto()
             .w_full()
             .max_w(px(620.0))
-            .max_h(px(540.0))
+            .max_h(gpui::relative(0.78))
             .flex()
             .flex_col()
             .rounded_xl()
@@ -5925,6 +6144,7 @@ impl Workspace {
             .child(
                 div()
                     .id("command-palette-results")
+                    .track_scroll(&self.palette_scroll)
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -5944,7 +6164,29 @@ impl Workspace {
                         )
                         .into_any_element()
                     }))
-                    .when(matches.is_empty(), |this| {
+                    .children(files.iter().enumerate().map(|(index, path)| {
+                        let relative = path.to_path_buf();
+                        div()
+                            .id(gpui::SharedString::from(format!("quick-file-{index}")))
+                            .flex_none()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .truncate()
+                            .cursor_pointer()
+                            .when(matches.len() + index == selected, |row| {
+                                row.bg(theme.accent_soft).text_color(theme.accent)
+                            })
+                            .hover(|row| row.bg(theme.hover))
+                            .text_sm()
+                            .child(relative.display().to_string())
+                            .on_click(
+                                cx.listener(move |ws, _, _, cx| {
+                                    ws.quick_open(relative.clone(), cx)
+                                }),
+                            )
+                    }))
+                    .when(matches.is_empty() && files.is_empty(), |this| {
                         this.child(
                             div()
                                 .h(px(38.0))
@@ -5955,7 +6197,19 @@ impl Workspace {
                                 .text_color(theme.faint)
                                 .child(self.tr("no_commands")),
                         )
-                    }),
+                    })
+                    .when(
+                        self.quick_files.as_ref().is_some_and(|index| index.partial),
+                        |list| {
+                            list.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .p_2()
+                                    .child(self.tr("index_partial")),
+                            )
+                        },
+                    ),
             )
     }
 
@@ -5970,6 +6224,11 @@ impl Workspace {
             PaletteCommand::Ai => self.state.toggle_ai(),
             PaletteCommand::Theme => self.state.toggle_theme(),
             PaletteCommand::Terminal => self.toggle_terminal(cx),
+            PaletteCommand::Agents => self.open_launcher(cx),
+            PaletteCommand::Search(mode) => self.open_search(mode, cx),
+            PaletteCommand::Definition => self.jump_symbol(false, cx),
+            PaletteCommand::SyntaxError => self.jump_symbol(true, cx),
+            PaletteCommand::NewFile => self.new_file_dialog(cx),
         }
         cx.notify();
     }
@@ -6166,16 +6425,18 @@ fn document_scrollbar(
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let completion =
-            self.settings
-                .inline_completion
-                .then(|| crate::document::CompletionEngine {
+            (self.settings.inline_completion && self.editor_context_allowed(cx)).then(|| {
+                crate::document::CompletionEngine {
                     runtime: self.runtime.clone(),
                     client: self.client.clone(),
                     config: self.settings.provider.clone(),
-                });
+                }
+            });
         let theme = Theme::from_mode(self.state.theme);
-        self.terminal
-            .update(cx, |terminal, _| terminal.set_theme(theme));
+        self.visible_terminal().update(cx, |terminal, _| {
+            terminal.set_theme(theme);
+            terminal.set_language(self.language);
+        });
         self.window_width = window.viewport_size().width.into();
         let panels = allocate_panel_widths(
             self.window_width,
@@ -6203,7 +6464,8 @@ impl Render for Workspace {
         if let Some(target) = self.pending_focus.take() {
             let handle = match target {
                 FocusTarget::Document => self.document.read(cx).focus_handle(cx),
-                FocusTarget::Terminal => self.terminal.read(cx).focus_handle(cx),
+                FocusTarget::Find => self.search.query.read(cx).focus_handle(cx),
+                FocusTarget::Terminal => self.visible_terminal().read(cx).focus_handle(cx),
                 FocusTarget::Palette => self.palette_input.read(cx).focus_handle(cx),
                 FocusTarget::Menu => self.menu_focus.clone(),
                 FocusTarget::Settings => {
@@ -6273,6 +6535,9 @@ impl Render for Workspace {
                 this.child(self.language_offer(theme, cx))
             })
             .when(overlay, |this| this.child(self.backdrop(title_height, cx)))
+            .when_some(self.launcher.as_ref(), |this, launcher| {
+                this.child(self.agent_picker(launcher, theme, cx))
+            })
             .when(self.state.palette_open, |this| {
                 this.child(self.command_palette(theme, cx))
             })
@@ -6292,6 +6557,9 @@ impl Render for Workspace {
                 self.pending_discard.is_some() || self.close_confirmation_open,
                 |this| this.child(self.unsaved_panel(theme, cx)),
             )
+            .when_some(self.save_conflict.as_ref(), |root, conflict| {
+                root.child(self.save_conflict_panel(conflict, theme, cx))
+            })
             .when_some(self.pending_trust.as_ref(), |root, request| {
                 // Preserve editor focus: blurring it would cancel inline completion
                 // and dismiss the very prompt needed to authorize it.
@@ -6354,6 +6622,8 @@ fn action_button(
 }
 
 fn keycap(label: &'static str, theme: Theme) -> impl IntoElement {
+    #[cfg(target_os = "macos")]
+    let label = label.replacen("Ctrl ", "⌘ ", 1);
     div()
         .flex_none()
         .whitespace_nowrap()
@@ -6394,20 +6664,25 @@ fn panel_title(title: &'static str, subtitle: &'static str, theme: Theme) -> imp
                 .text_color(theme.muted)
                 .child(title),
         )
-        .child(div().text_xs().text_color(theme.faint).child(subtitle))
+        .child(
+            div()
+                .text_xs()
+                .truncate()
+                .text_color(theme.muted)
+                .child(subtitle),
+        )
 }
 
 fn empty_chat(theme: Theme, language: Language) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .w_full()
         .min_w(px(0.0))
         .whitespace_normal()
-        .p_4()
+        .p_2()
         .rounded_lg()
-        .bg(theme.raised)
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -6424,7 +6699,7 @@ fn empty_chat(theme: Theme, language: Language) -> impl IntoElement {
             div()
                 .text_xs()
                 .line_height(px(18.0))
-                .text_color(theme.faint)
+                .text_color(theme.muted)
                 .child(tr(language, "chat_security")),
         )
 }
@@ -6679,7 +6954,9 @@ fn command_row(
                 .text_color(theme.text)
                 .child(label),
         )
-        .child(keycap(shortcut, theme))
+        .when(!shortcut.is_empty(), |row| {
+            row.child(keycap(shortcut, theme))
+        })
 }
 
 #[cfg(test)]
@@ -8624,7 +8901,7 @@ mod tests {
                     ("auto-cancel", tr(language, "close").into()),
                 ],
             );
-            for id in ["auto-run", "auto-cancel", "send-button"] {
+            for id in ["auto-run", "unattended", "auto-cancel", "send-button"] {
                 let button = cx.debug_bounds(id).unwrap();
                 assert!(
                     button.left() >= assistant.left()

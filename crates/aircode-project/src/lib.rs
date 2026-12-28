@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use aircode_core::protected_name as ignored;
 pub use notify::RecommendedWatcher;
 use notify::Watcher;
 
@@ -30,6 +31,16 @@ pub enum ProjectKind {
     Python,
     Dart,
     Flutter,
+    TypeScript,
+    JavaScript,
+    Go,
+    Java,
+    Kotlin,
+    Swift,
+    CMake,
+    PHP,
+    Ruby,
+    Dotnet,
     #[default]
     Unknown,
 }
@@ -50,10 +61,65 @@ impl ProjectKind {
         if regular_marker(root, "Cargo.toml") {
             return Self::Rust;
         }
-        if regular_marker(root, "pyproject.toml") {
-            return Self::Python;
+        for (marker, kind) in [
+            ("pyproject.toml", Self::Python),
+            ("requirements.txt", Self::Python),
+            ("setup.py", Self::Python),
+            ("go.mod", Self::Go),
+            ("go.work", Self::Go),
+            ("Package.swift", Self::Swift),
+            ("composer.json", Self::PHP),
+            ("Gemfile", Self::Ruby),
+            ("CMakeLists.txt", Self::CMake),
+            ("build.gradle.kts", Self::Kotlin),
+            ("pom.xml", Self::Java),
+            ("build.gradle", Self::Java),
+            ("global.json", Self::Dotnet),
+            ("Directory.Build.props", Self::Dotnet),
+            ("tsconfig.json", Self::TypeScript),
+            ("package.json", Self::JavaScript),
+        ] {
+            if regular_marker(root, marker) {
+                return kind;
+            }
         }
         Self::Unknown
+    }
+}
+
+/// A bounded set of paths per UI refresh. Unknown or very large changes
+/// (for example a checkout) invalidate all open buffers.
+#[derive(Default)]
+pub struct Changes {
+    all: bool,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl Changes {
+    fn record(&mut self, paths: Vec<PathBuf>) {
+        if self.all {
+            return;
+        }
+        if paths.is_empty() || self.paths.len().saturating_add(paths.len()) > 1024 {
+            self.all = true;
+            self.paths.clear();
+        } else {
+            self.paths.extend(paths);
+        }
+    }
+
+    pub fn touches(&self, path: &Path) -> bool {
+        self.all || path.ancestors().any(|parent| self.paths.contains(parent))
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct ProjectEvents(std::sync::Arc<std::sync::Mutex<Changes>>);
+
+impl ProjectEvents {
+    pub fn take(&self) -> Option<Changes> {
+        let mut changes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (changes.all || !changes.paths.is_empty()).then(|| std::mem::take(&mut *changes))
     }
 }
 
@@ -62,6 +128,47 @@ pub struct Project {
     kind: ProjectKind,
     expanded: BTreeSet<PathBuf>,
     cache: BTreeMap<PathBuf, Vec<ProjectEntry>>,
+}
+
+/// Relative paths for quick open. No source text is read.
+pub fn file_index(root: &Path) -> (Vec<PathBuf>, bool) {
+    let mut pending = vec![root.to_owned()];
+    let mut files = Vec::new();
+    let mut partial = false;
+    let mut budget = 30_000_usize;
+    'scan: while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            partial = true;
+            continue;
+        };
+        for item in entries {
+            if budget == 0 {
+                partial = true;
+                break 'scan;
+            }
+            budget -= 1;
+            let Ok(item) = item else {
+                partial = true;
+                continue;
+            };
+            if ignored(&item.file_name().to_string_lossy()) {
+                continue;
+            }
+            let Ok(kind) = item.file_type() else {
+                partial = true;
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(item.path())
+            } else if kind.is_file()
+                && let Ok(path) = item.path().strip_prefix(root)
+            {
+                files.push(path.to_owned())
+            }
+        }
+    }
+    files.sort_unstable();
+    (files, partial)
 }
 
 impl Project {
@@ -85,13 +192,38 @@ impl Project {
         self.kind
     }
 
-    pub fn watch(
-        &self,
-    ) -> std::io::Result<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<()>)> {
-        let (sender, receiver) = std::sync::mpsc::channel();
+    pub fn watch(&self) -> std::io::Result<(notify::RecommendedWatcher, ProjectEvents)> {
+        let receiver = ProjectEvents::default();
+        let sender = receiver.clone();
+        let root = self.root.clone();
         let mut watcher = notify::RecommendedWatcher::new(
-            move |_| {
-                let _ = sender.send(());
+            move |result: notify::Result<notify::Event>| {
+                let paths = if let Ok(event) = result {
+                    if event.kind.is_access() {
+                        return;
+                    }
+                    if !event.paths.is_empty()
+                        && event.paths.iter().all(|path| {
+                            path.strip_prefix(&root).ok().is_some_and(|relative| {
+                                relative.iter().any(|part| ignored(&part.to_string_lossy()))
+                            })
+                        })
+                    {
+                        return;
+                    }
+                    if event.need_rescan() {
+                        Vec::new()
+                    } else {
+                        event.paths
+                    }
+                } else {
+                    Vec::new()
+                };
+                sender
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(paths);
             },
             notify::Config::default(),
         )
@@ -316,27 +448,51 @@ fn yaml_without_comment(line: &str) -> &str {
     line
 }
 
-fn ignored(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".idea"
-            | ".vscode"
-            | "target"
-            | "node_modules"
-            | "dist"
-            | "build"
-            | ".env"
-            | ".venv"
-    ) || name.ends_with(".env")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.contains("credential")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_watcher_matches_canonical_editor_path() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("aircode-watch-{}", std::process::id()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/sample.rs");
+        fs::write(&file, "fn main() {}").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let project = Project::open(&root).unwrap();
+        let (watcher, events) = project.watch().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut matched = false;
+        while Instant::now() < deadline {
+            fs::write(&file, "fn main() { /* changed */ }").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            if events.take().is_some_and(|e| e.touches(&canonical)) {
+                matched = true;
+                break;
+            }
+        }
+        drop(watcher);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matched, "watcher missed an edit to {canonical:?}");
+    }
+
+    #[test]
+    fn event_bursts_coalesce_and_overflow_safely() {
+        let events = ProjectEvents::default();
+        assert!(events.take().is_none());
+        events
+            .0
+            .lock()
+            .unwrap()
+            .record(vec!["src".into(), "data.json".into()]);
+        let paths = events.take().unwrap();
+        assert!(paths.touches(Path::new("src/mod.rs")));
+        assert!(!paths.touches(Path::new("tests/mod.rs")));
+        assert!(events.take().is_none());
+        events.0.lock().unwrap().record(vec!["file".into(); 1025]);
+        assert!(events.take().unwrap().touches(Path::new("tests/mod.rs")));
+    }
 
     #[test]
     fn tree_is_lazy_sorted_and_expandable() {
@@ -459,6 +615,45 @@ mod tests {
         assert_eq!(ProjectKind::detect(&root), ProjectKind::Rust);
         let project = Project::open(&root).unwrap();
         assert_eq!(project.kind(), ProjectKind::Rust);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_index_excludes_protected_and_generated_files() {
+        let root = detection_root("index");
+        for path in [
+            "src/Main.TS",
+            "scripts/run",
+            "dist/main.js",
+            ".env",
+            ".ssh/key",
+            "assets/secret.pem",
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let (files, partial) = file_index(&root);
+        assert_eq!(
+            files,
+            vec![PathBuf::from("scripts/run"), PathBuf::from("src/Main.TS")]
+        );
+        assert!(!partial);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn marker_priority_preserves_native_projects_with_frontends() {
+        let root = detection_root("frontend");
+        for (file, expected) in [
+            ("package.json", ProjectKind::JavaScript),
+            ("tsconfig.json", ProjectKind::TypeScript),
+            ("go.mod", ProjectKind::Go),
+            ("Cargo.toml", ProjectKind::Rust),
+        ] {
+            fs::write(root.join(file), "").unwrap();
+            assert_eq!(ProjectKind::detect(&root), expected);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

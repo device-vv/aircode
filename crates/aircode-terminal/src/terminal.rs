@@ -169,7 +169,7 @@ struct CleanupRequest {
 pub struct Terminal {
     shared: Arc<Shared>,
     master: SharedMaster,
-    input: Option<SyncSender<Vec<u8>>>,
+    input: Option<Arc<SyncSender<Vec<u8>>>>,
     cleanup: Option<SyncSender<CleanupRequest>>,
     cleanup_thread: Option<JoinHandle<()>>,
     process_id: Option<u32>,
@@ -190,6 +190,8 @@ impl Terminal {
             command.arg(argument);
         }
         command.cwd(&config.command.cwd);
+        #[cfg(unix)]
+        command.env("TERM", "xterm-256color");
         for (key, value) in &config.command.environment {
             command.env(key, value);
         }
@@ -224,6 +226,9 @@ impl Terminal {
         let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
         let (update_sender, update_receiver) = mpsc::sync_channel::<()>(1);
         let (input_sender, input_receiver) = mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE_CHUNKS);
+        let input_sender = Arc::new(input_sender);
+        // A strong sender here would keep the writer alive during cleanup.
+        let replies = Arc::downgrade(&input_sender);
         let (cleanup_sender, cleanup_receiver) = mpsc::sync_channel::<CleanupRequest>(1);
 
         let reader_shared = Arc::clone(&shared);
@@ -236,7 +241,16 @@ impl Terminal {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
-                            reader_shared.grid().process(&buffer[..count]);
+                            let response = {
+                                let mut grid = reader_shared.grid();
+                                grid.process(&buffer[..count]);
+                                grid.take_replies()
+                            };
+                            if !response.is_empty() {
+                                if let Some(input) = replies.upgrade() {
+                                    let _ = input.try_send(response);
+                                }
+                            }
                             notify(&reader_updates);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -339,6 +353,15 @@ impl Terminal {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(TerminalError::InputQueueFull),
             Err(TrySendError::Disconnected(_)) => Err(TerminalError::Closed),
+        }
+    }
+
+    pub fn send_paste(&self, text: &str) -> Result<(), TerminalError> {
+        let clean = text.replace(['\x1b', '\u{9b}'], "");
+        if self.shared.grid().bracketed_paste() {
+            self.send_input(format!("\x1b[200~{clean}\x1b[201~").as_bytes())
+        } else {
+            self.send_input(clean.as_bytes())
         }
     }
 

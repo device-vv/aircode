@@ -1,3 +1,52 @@
+/// Common exclusions for project discovery, file tools and implicit model input.
+/// A project root itself can have any name, so callers pass relative components.
+pub fn protected_name(name: &str) -> bool {
+    let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".git"
+            | ".venv"
+            | "target"
+            | "node_modules"
+            | "dist"
+            | "build"
+            | ".idea"
+            | ".vscode"
+            | ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ed25519"
+    ) || name.starts_with(".env")
+        || [".env", ".pem", ".key", ".p12", ".pfx", ".jks"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        || name.contains("credential")
+}
+
+pub fn allows_editor_context(path: &std::path::Path, root: Option<&std::path::Path>) -> bool {
+    use std::path::Component;
+    let relative = match root {
+        Some(root) => match path.strip_prefix(root) {
+            Ok(relative) => relative,
+            Err(_) => return false,
+        },
+        None => path,
+    };
+    relative.file_name().is_some()
+        && relative.components().all(|part| match part {
+            Component::Normal(name) => !protected_name(&name.to_string_lossy()),
+            Component::ParentDir => false,
+            _ => true,
+        })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavigationPanel {
     Project,
@@ -93,6 +142,32 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_file_context_is_confined_and_excludes_sensitive_names() {
+        let root = std::path::Path::new("example");
+        for path in [
+            "../other",
+            "out/.env.local",
+            "file.PEM",
+            ".ssh/config",
+            "keys/id_rsa",
+            "api.key",
+            "node_modules/demo.js",
+            "credentials.json",
+        ] {
+            assert!(
+                !allows_editor_context(&root.join(path), Some(root)),
+                "{path}"
+            );
+        }
+        assert!(!allows_editor_context(
+            std::path::Path::new("other/main.rs"),
+            Some(root)
+        ));
+        assert!(allows_editor_context(&root.join("src/main.rs"), Some(root)));
+        assert!(!allows_editor_context(&root.join(".env"), None));
+    }
 
     #[test]
     fn selecting_active_navigation_panel_hides_it() {

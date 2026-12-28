@@ -11,7 +11,23 @@
 
 AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.7** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
 
-No Electron, embedded browser, CLI agent, or protocol-translating proxy is used. API keys stay in the operating system's credential store.
+The built-in agent connects directly to providers. AIRcode stores its saved API keys in the operating system's credential store.
+
+### Desktop preview from source
+
+These features are newer than the v0.3.7 downloads below.
+
+The local Linux x86_64 preview targets Ubuntu 24.04 with a working Vulkan driver. If `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` and `libxcb-xkb1`. When the Wayland compositor is incompatible, AIRcode uses X11 if the session provides it.
+
+1. Open a trusted folder or start with `aircode --project my-project`. A directory and individual files can also be passed as positional arguments.
+2. Press **Ctrl+Shift+A** (**⌘⇧A** on macOS) or click **CLI agents**. Installed clients appear first. Choose a client to start it in a separate interactive terminal at the project root. Use **Choose executable…** for another trusted program installed outside the project. AIRcode searches absolute PATH entries and common install directories.
+3. Switch between tabs without stopping the clients. Hiding the panel or switching projects leaves sessions running. Return to the project and use **End session** to close the selected client. External edits refresh clean tabs. When saving a conflicting edit you can keep editing, save a copy or explicitly replace the disk version.
+
+The launcher recognizes Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`), Gemini CLI, OpenCode, GitHub Copilot, Cursor Agent, Grok Build, Aider, Kimi Code, Qwen Code, Goose, Mistral Vibe, Cline, Amp and Pi. Install and authenticate each client separately. Check the detected program before launch. External clients run with your OS permissions, use their own settings and may send project data to their providers. They do not inherit AIRcode's tool restrictions or join its built-in agent queue.
+
+For the built-in agent, **Auto run → Unattended** enables project edits and selected checks without repeated prompts. Restricted actions are skipped and reported to the model. Enable this only for trusted projects and providers. Builds and tests run project code. Network trust, task limits and manual stop remain in effect.
+
+The preview includes 43 syntax modes. Use **Ctrl+P** to find files by path or commands, **Ctrl+F/H** to find or replace, **Ctrl+G** to go to a line, and **Ctrl+Space** to request AI completion when enabled. Use ⌘ instead of Ctrl on macOS except for Ctrl+Space. **F8** visits syntax errors and **F12** looks for a definition in the current file using the syntax tree. These shortcuts do not provide full language-server diagnostics.
 
 ### Download v0.3.7
 
@@ -219,7 +235,23 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.7** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
 
-Без Electron, встроенного браузера, CLI-агентов и прокси для преобразования протоколов. API-ключи хранятся в системном хранилище ОС.
+Встроенный агент подключается напрямую к провайдерам. Сохранённые в AIRcode API-ключи хранятся в системном хранилище учётных данных.
+
+### Новые возможности в сборке из исходников
+
+В опубликованные ниже архивы v0.3.7 эти изменения ещё не входят.
+
+Локальная сборка для Linux x86_64 рассчитана на Ubuntu 24.04 с работающим драйвером Vulkan. При ошибке загрузки `libxkbcommon-x11.so.0` установите пакеты `libxkbcommon-x11-0` и `libxcb-xkb1`. При несовместимой версии Wayland AIRcode переключается на X11, если он доступен.
+
+1. Откройте доверенную папку или запустите `aircode --project my-project`. Папку и отдельные файлы можно передавать и без флага.
+2. Нажмите **Ctrl+Shift+A** (**⌘⇧A** на macOS) или **Агенты CLI**. Найденные клиенты идут первыми. Выбранный агент откроется в отдельной интерактивной вкладке терминала в корне проекта. Если нужного клиента нет в списке, нажмите **Выбрать программу…** и укажите доверенный исполняемый файл вне проекта. AIRcode проверяет абсолютные пути в PATH и типовые каталоги установки.
+3. Переключайтесь между вкладками. Когда вы скрываете панель или меняете проект, запущенные агенты продолжают работать. Для остановки вернитесь к проекту, выберите вкладку и нажмите **Завершить**. Внешние правки подгружаются во вкладки без своих изменений. При конфликте сохранения можно продолжить редактирование, сохранить копию или явно заменить версию на диске.
+
+AIRcode ищет Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`), Gemini CLI, OpenCode, GitHub Copilot, Cursor Agent, Grok Build, Aider, Kimi Code, Qwen Code, Goose, Mistral Vibe, Cline, Amp и Pi. Установка и вход в аккаунт выполняются отдельно для каждого клиента. Проверяйте путь перед запуском. Внешние клиенты работают с правами вашей учётной записи, используют собственные настройки и могут передавать данные проекта своим провайдерам. Ограничения инструментов AIRcode и очередь встроенных агентов на них не распространяются.
+
+Для встроенного агента нажмите **Автономно → Без запросов**. Он сможет править файлы и выполнять типовые проверки без повторных вопросов. Если действие запрещено, агент получит сообщение об этом и сможет выбрать другой путь. Используйте этот режим только с доверенными проектами и провайдерами. Сборка и тесты могут выполнять код проекта. Сохраняются проверка доверия серверу, лимиты задачи и ручная остановка.
+
+Доступны 43 режима подсветки. **Ctrl+P** ищет файлы по пути и команды, **Ctrl+F** открывает поиск, **Ctrl+H** — замену, **Ctrl+G** — переход к строке. **Ctrl+Space** запрашивает ИИ-подсказку при включённом автодополнении. На macOS используйте ⌘ вместо Ctrl, кроме Ctrl+Space. **F8** переходит к синтаксической ошибке, **F12** ищет определение в текущем файле по дереву разбора. Эти функции не заменяют полную диагностику языкового сервера.
 
 ### Скачать v0.3.7
 

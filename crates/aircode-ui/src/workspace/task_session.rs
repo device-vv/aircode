@@ -64,7 +64,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn persist_checkpoint(&self) -> Result<(), String> {
+    pub(super) fn persist_checkpoint(&self) -> Result<(), String> {
         let (Some(store), Some(task)) = (&self.history_store, &self.task) else {
             return Ok(());
         };
@@ -277,6 +277,14 @@ impl Workspace {
             return tools;
         };
         let schemas = tools.as_array_mut().expect("tool definitions are an array");
+        if self.unattended() {
+            schemas.retain(|tool| {
+                !matches!(
+                    tool["function"]["name"].as_str(),
+                    Some("move_file" | "delete_file")
+                )
+            });
+        }
         schemas.push(task::progress_tool());
         if self.command_log().is_some() {
             schemas.push(aircode_agent::command_output_tool());
@@ -317,6 +325,11 @@ impl Workspace {
         );
         policy.push_str(" Use one small tool call per step. Prefer edit_file over rewriting files. Re-read changed files to verify. Report next_step DONE when finished or BLOCKED for user input, then give your final reply.");
         if self.auto_running() {
+            if self.unattended() {
+                policy.push_str(" No interactive approvals. Never move or delete files. Only use these exact project commands (choose relevant checks): ");
+                policy.push_str(&aircode_agent::PROJECT_CHECKS.join(", "));
+                policy.push_str(". If a tool is unavailable, choose an allowed alternative or report BLOCKED. Never bypass these limits.");
+            }
             policy.push_str(" Keep working without asking to continue. Give brief milestone updates in the user's language. Verify changes before DONE. Prefer direct checks like cargo test, python -m pytest, go test ./... or dart analyze without shell operators. If verification fails, fix and retry or report BLOCKED.");
             if !self.autonomy.failed_commands.is_empty() {
                 policy.push_str(
@@ -621,6 +634,18 @@ mod tests {
             ];
             // A text-only interim response should not terminate an autonomous task.
             replies.push("data: {\"choices\":[{\"delta\":{\"content\":\"Продолжу проверку\"},\"finish_reason\":\"stop\"}]}\n\n".into());
+            if window == 4096 {
+                replies.push(tool_stream(
+                    "denied",
+                    "delete_file",
+                    json!({"path":"example.py"}),
+                ));
+                replies.push(tool_stream(
+                    "shell",
+                    "run_command",
+                    json!({"command":"echo not-an-allowed-check"}),
+                ));
+            }
             for i in 0..34 {
                 replies.push(tool_stream(&format!("edit-{i}"),"edit_file",json!({
                     "path":"example.py", "old_text":format!("print({i})"), "new_text":format!("print({})",i+1)
@@ -648,6 +673,7 @@ mod tests {
             ws.open_project_path(project.clone(), cx);
             ws.permission = PermissionMode::AskEvery;
             ws.autonomy.enabled = true;
+            ws.autonomy.unattended = window == 4096;
             ws.current_config = ProviderConfig::new(ProviderKind::OpenAiCompatible);
             allow_test_server(ws, &url);
             ws.current_config.base_url = url;
@@ -690,7 +716,7 @@ mod tests {
                 ws.status
             );
             let task = ws.task.as_ref().unwrap();
-            assert_eq!(task.steps, 71);
+            assert_eq!(task.steps, if window == 4096 { 73 } else { 71 });
             assert!(
                 ws.chat
                     .iter()
@@ -724,7 +750,7 @@ mod tests {
             );
         });
         let bodies = server.join().unwrap();
-        assert_eq!(bodies.len(), 75);
+        assert_eq!(bodies.len(), if window == 4096 { 77 } else { 75 });
         for (i, request) in bodies.iter().enumerate() {
             assert_eq!(request["max_tokens"], window * 1800 / 8192);
             let messages = request["messages"].to_string();
@@ -744,7 +770,13 @@ mod tests {
             if i == 5 {
                 assert!(messages.contains("Continue unfinished work"));
             }
-            if i == 73 {
+            if window == 4096 {
+                assert!(!request["tools"].to_string().contains("delete_file"));
+                if matches!(i, 6 | 7) {
+                    assert!(messages.contains("Unavailable in unattended mode"));
+                }
+            }
+            if i == bodies.len() - 2 {
                 assert!(messages.contains("print(34)"), "missing last readback");
             }
             assert!(!messages.contains("bad.py"));

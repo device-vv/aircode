@@ -8,6 +8,7 @@ pub(super) const PROGRESS_SPEAKER: &str = "AIR (progress)";
 #[derive(Default)]
 pub(super) struct Autonomy {
     pub(super) enabled: bool,
+    pub(super) unattended: bool,
     arming: bool,
     pub(super) review_pending: bool,
     progress: progress::Progress,
@@ -24,6 +25,7 @@ impl Autonomy {
     pub(super) fn begin(&mut self, review_pending: bool) {
         *self = Self {
             enabled: self.enabled,
+            unattended: self.unattended && self.enabled,
             timer_running: self.timer_running,
             review_pending,
             ..Self::default()
@@ -34,6 +36,28 @@ impl Autonomy {
 impl Workspace {
     pub(super) fn auto_running(&self) -> bool {
         self.autonomy.enabled && self.has_active_task()
+    }
+
+    pub(super) fn unattended(&self) -> bool {
+        self.auto_running() && self.autonomy.unattended && !self.autonomy.review_pending
+    }
+
+    // Count rejected calls against both the replay guard and the work budget.
+    // They never reach the executor, so don't invent a failed command result.
+    pub(super) fn skip_restricted(&mut self, call: &ToolCall, cx: &mut Context<Self>) {
+        let error = "Unavailable in unattended mode. Use an allowed alternative or report BLOCKED if required.";
+        if !self.claim_action(call, cx) {
+            return;
+        }
+        if let Some(task) = self.task.as_mut() {
+            task::after_tool(task, call, &format!("Tool error: {error}"));
+        }
+        if let Err(e) = self.persist_checkpoint() {
+            self.fail_turn(format!("{}: {e}", self.tr("history_save_failed")), cx);
+            return;
+        }
+        self.prepare_agent_activity(call, AgentActivityState::Failed);
+        self.complete_local_tool_error(call, error.to_owned(), cx);
     }
 
     pub(super) fn current_window(&self) -> Option<usize> {
@@ -280,7 +304,9 @@ impl Workspace {
                     .gap_1()
                     .child(
                         action_button(
-                            self.tr(if enabled {
+                            self.tr(if enabled && self.autonomy.unattended {
+                                "unattended_active"
+                            } else if enabled {
                                 "auto_active"
                             } else if arming {
                                 "auto_allow"
@@ -297,7 +323,9 @@ impl Workspace {
                                     this.cancel_turn(cx);
                                 }
                                 this.autonomy.enabled = false;
+                                this.autonomy.unattended = false;
                             } else if !this.streaming && this.project.is_some() {
+                                this.autonomy.unattended = false;
                                 this.autonomy.enabled = this.autonomy.arming;
                                 this.autonomy.arming = !this.autonomy.arming;
                             }
@@ -306,6 +334,20 @@ impl Workspace {
                     )
                     .when(arming, |row| {
                         row.child(
+                            action_button(self.tr("unattended"), "unattended", true, theme)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.autonomy.arming
+                                        && !this.streaming
+                                        && this.project.is_some()
+                                    {
+                                        this.autonomy.arming = false;
+                                        this.autonomy.enabled = true;
+                                        this.autonomy.unattended = true;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
                             action_button(self.tr("close"), "auto-cancel", false, theme).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.autonomy.arming = false;

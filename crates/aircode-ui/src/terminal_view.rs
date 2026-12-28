@@ -93,6 +93,15 @@ impl TerminalView {
     }
 
     pub fn start(&mut self, project_root: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.start_program(project_root, None, cx);
+    }
+
+    pub fn start_program(
+        &mut self,
+        project_root: Option<PathBuf>,
+        program: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(
             self.status,
             TerminalStatus::Starting | TerminalStatus::Running
@@ -115,7 +124,11 @@ impl TerminalView {
             cx.notify();
             return;
         };
-        let command = match system_shell_command(&cwd) {
+        let result = match program {
+            Some(path) => agent_command(&cwd, path),
+            None => system_shell_command(&cwd),
+        };
+        let command = match result {
             Ok(command) => command,
             Err(error) => {
                 self.status = TerminalStatus::Failed;
@@ -233,8 +246,12 @@ impl TerminalView {
             && ((modifiers.ctrl && modifiers.shift)
                 || (cfg!(target_os = "macos") && keystroke.modifiers.platform))
         {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.send_text(&text, cx);
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                && let Some(terminal) = &self.terminal
+                && terminal.send_paste(&text).is_ok()
+            {
+                self.scroll_offset = 0;
+                cx.notify();
             }
             cx.stop_propagation();
             return;
@@ -774,6 +791,43 @@ fn terminal_color(color: TerminalColor, default: gpui::Hsla) -> gpui::Hsla {
     }
 }
 
+pub(crate) fn agent_command(cwd: &Path, path: &Path) -> Result<ProcessCommand, String> {
+    if !path.is_absolute() {
+        return Err("Expected an absolute executable path".into());
+    }
+    #[cfg(windows)]
+    {
+        let cwd = windows_shell_path(cwd)?;
+        let path = windows_shell_path(path)?;
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "cmd" | "bat" | "ps1") {
+            let system = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            return Ok(ProcessCommand::new(
+                system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+                cwd,
+            )
+            .env("AIRCODE_CLI_PATH", path)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                "& $env:AIRCODE_CLI_PATH",
+            ]));
+        }
+        Ok(ProcessCommand::new(path, cwd))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(ProcessCommand::new(path, cwd))
+    }
+}
+
 fn system_shell_command(cwd: &Path) -> Result<ProcessCommand, String> {
     #[cfg(windows)]
     {
@@ -934,6 +988,59 @@ fn utf16_to_byte(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_in_a_path_with_spaces_starts_in_the_project_and_reads_input() {
+        use std::{
+            fs,
+            time::{Duration, Instant},
+        };
+        let dir = std::env::temp_dir().join(format!("aircode cli's test {}", std::process::id()));
+        let cwd = dir.join("project & data");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("marker.txt"), "PROJECT-OK\n").unwrap();
+        #[cfg(windows)]
+        let (path, program) = (
+            dir.join("cli test.cmd"),
+            "@echo off\r\ntype marker.txt\r\nset /p answer=\r\necho CLIENT-%answer%\r\n",
+        );
+        #[cfg(unix)]
+        let (path, program) = (
+            dir.join("cli test"),
+            "#!/bin/sh\ncat marker.txt\nread -r answer\necho CLIENT-$answer\n",
+        );
+        fs::write(&path, program).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let command =
+            agent_command(&cwd.canonicalize().unwrap(), &path.canonicalize().unwrap()).unwrap();
+        let (terminal, _) = Terminal::spawn(TerminalConfig::new(command)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut sent = false;
+        loop {
+            let screen = terminal.snapshot();
+            let output = (0..screen.size.rows())
+                .filter_map(|row| screen.row_text(row))
+                .collect::<String>();
+            if output.contains("CLIENT-42") {
+                break;
+            }
+            if !sent && output.contains("PROJECT-OK") {
+                terminal.send_input(b"42\r").unwrap();
+                sent = true;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Interactive client failed: {output}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        terminal.close_timeout(Duration::from_secs(5)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

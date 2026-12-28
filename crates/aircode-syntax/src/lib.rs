@@ -1,4 +1,10 @@
-use std::{cmp::Ordering, collections::BinaryHeap, ops::Range, path::Path};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+    ops::Range,
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
@@ -26,7 +32,7 @@ struct CapturedSpan {
     specificity: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Language {
     Rust,
     Python,
@@ -40,29 +46,105 @@ pub enum Language {
     Java,
     CSharp,
     Html,
+    Vue,
+    Dockerfile,
     Css,
     Json,
     Toml,
     Yaml,
     Markdown,
+    Bash,
+    Ruby,
+    Php,
+    Kotlin,
+    Swift,
+    Lua,
+    Scala,
+    Haskell,
+    Elixir,
+    PowerShell,
+    Sql,
+    Xml,
+    Svelte,
+    Zig,
+    Hcl,
+    R,
+    Make,
+    CMake,
+    ObjectiveC,
+    Julia,
+    Nix,
+    Graphql,
+    Ini,
+    Groovy,
 }
 
 impl Language {
     pub fn from_path(path: &Path) -> Option<Self> {
+        match path.file_name()?.to_str()?.to_ascii_lowercase().as_str() {
+            "makefile" | "gnumakefile" => return Some(Self::Make),
+            "cmakelists.txt" => return Some(Self::CMake),
+            n if n == "dockerfile"
+                || n == "containerfile"
+                || n.starts_with("dockerfile.")
+                || n.starts_with("containerfile.") =>
+            {
+                return Some(Self::Dockerfile);
+            }
+            "gemfile" | "rakefile" | "podfile" | "brewfile" | "vagrantfile" => {
+                return Some(Self::Ruby);
+            }
+            ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile" => {
+                return Some(Self::Bash);
+            }
+            "jenkinsfile" => return Some(Self::Groovy),
+            ".editorconfig" | ".gitconfig" => return Some(Self::Ini),
+            "cargo.lock" | "pipfile" => return Some(Self::Toml),
+            _ => {}
+        }
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
+            "sh" | "bash" | "zsh" | "ksh" | "bats" => Some(Self::Bash),
+            "rb" | "rake" | "gemspec" | "ru" => Some(Self::Ruby),
+            "php" | "phtml" | "php8" | "php7" => Some(Self::Php),
+            "kt" | "kts" => Some(Self::Kotlin),
+            "swift" => Some(Self::Swift),
+            "lua" => Some(Self::Lua),
+            "scala" | "sc" | "sbt" => Some(Self::Scala),
+            "hs" => Some(Self::Haskell),
+            "ex" | "exs" => Some(Self::Elixir),
+            "ps1" | "psm1" | "psd1" => Some(Self::PowerShell),
+            "sql" | "ddl" | "dml" | "psql" => Some(Self::Sql),
+            "xml" | "svg" | "xsl" | "xslt" | "xsd" | "plist" | "xaml" | "csproj" | "fsproj"
+            | "vbproj" | "resx" | "pom" => Some(Self::Xml),
+            "svelte" => Some(Self::Svelte),
+            "zig" | "zon" => Some(Self::Zig),
+            "hcl" | "tf" | "tfvars" => Some(Self::Hcl),
+            "r" | "rscript" => Some(Self::R),
+            "mk" | "mak" | "makefile" => Some(Self::Make),
+            "cmake" => Some(Self::CMake),
+            "m" | "mm" => Some(Self::ObjectiveC),
+            "jl" => Some(Self::Julia),
+            "nix" => Some(Self::Nix),
+            "graphql" | "gql" | "graphqls" => Some(Self::Graphql),
+            "ini" | "cfg" | "properties" => Some(Self::Ini),
+            "groovy" | "gradle" | "gvy" => Some(Self::Groovy),
             "rs" => Some(Self::Rust),
-            "py" | "pyi" => Some(Self::Python),
+            "py" | "pyi" | "pyw" => Some(Self::Python),
             "dart" => Some(Self::Dart),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "go" => Some(Self::Go),
             "c" | "h" => Some(Self::C),
-            "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some(Self::Cpp),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "inl" | "cu" | "cuh" => {
+                Some(Self::Cpp)
+            }
             "java" => Some(Self::Java),
             "cs" => Some(Self::CSharp),
             "html" | "htm" => Some(Self::Html),
+            "vue" => Some(Self::Vue),
+            "dockerfile" | "containerfile" => Some(Self::Dockerfile),
             "css" => Some(Self::Css),
             "json" | "jsonc" => Some(Self::Json),
             "toml" => Some(Self::Toml),
@@ -86,11 +168,37 @@ impl Language {
             Self::Java => "Java",
             Self::CSharp => "C#",
             Self::Html => "HTML",
+            Self::Vue => "Vue",
+            Self::Dockerfile => "Dockerfile",
             Self::Css => "CSS",
             Self::Json => "JSON",
             Self::Toml => "TOML",
             Self::Yaml => "YAML",
             Self::Markdown => "Markdown",
+            Self::Bash => "Bash",
+            Self::Ruby => "Ruby",
+            Self::Php => "PHP",
+            Self::Kotlin => "Kotlin",
+            Self::Swift => "Swift",
+            Self::Lua => "Lua",
+            Self::Scala => "Scala",
+            Self::Haskell => "Haskell",
+            Self::Elixir => "Elixir",
+            Self::PowerShell => "PowerShell",
+            Self::Sql => "SQL",
+            Self::Xml => "XML",
+            Self::Svelte => "Svelte",
+            Self::Zig => "Zig",
+            Self::Hcl => "HCL",
+            Self::R => "R",
+            Self::Make => "Makefile",
+            Self::CMake => "CMake",
+            Self::ObjectiveC => "Objective-C",
+            Self::Julia => "Julia",
+            Self::Nix => "Nix",
+            Self::Graphql => "GraphQL",
+            Self::Ini => "INI",
+            Self::Groovy => "Groovy",
         }
     }
 
@@ -108,11 +216,37 @@ impl Language {
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Self::Html => tree_sitter_html::LANGUAGE.into(),
+            Self::Vue => tree_sitter_vue_next::LANGUAGE.into(),
+            Self::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
             Self::Css => tree_sitter_css::LANGUAGE.into(),
             Self::Json => tree_sitter_json::LANGUAGE.into(),
             Self::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
             Self::Yaml => tree_sitter_yaml::LANGUAGE.into(),
             Self::Markdown => tree_sitter_md::LANGUAGE.into(),
+            Self::Bash => tree_sitter_bash::LANGUAGE.into(),
+            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Self::Swift => tree_sitter_swift::LANGUAGE.into(),
+            Self::Lua => tree_sitter_lua::LANGUAGE.into(),
+            Self::Scala => tree_sitter_scala::LANGUAGE.into(),
+            Self::Haskell => tree_sitter_haskell::LANGUAGE.into(),
+            Self::Elixir => tree_sitter_elixir::LANGUAGE.into(),
+            Self::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
+            Self::Sql => tree_sitter_sequel::LANGUAGE.into(),
+            Self::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
+            Self::Svelte => tree_sitter_svelte_ng::LANGUAGE.into(),
+            Self::Zig => tree_sitter_zig::LANGUAGE.into(),
+            Self::Hcl => tree_sitter_hcl::LANGUAGE.into(),
+            Self::R => tree_sitter_r::LANGUAGE.into(),
+            Self::Make => tree_sitter_make::LANGUAGE.into(),
+            Self::CMake => tree_sitter_cmake::LANGUAGE.into(),
+            Self::ObjectiveC => tree_sitter_objc::LANGUAGE.into(),
+            Self::Julia => tree_sitter_julia::LANGUAGE.into(),
+            Self::Nix => tree_sitter_nix::LANGUAGE.into(),
+            Self::Graphql => tree_sitter_graphql::LANGUAGE.into(),
+            Self::Ini => tree_sitter_ini::LANGUAGE.into(),
+            Self::Groovy => tree_sitter_groovy::LANGUAGE.into(),
         }
     }
 }
@@ -121,7 +255,7 @@ pub struct SyntaxHighlighter {
     language: Language,
     parser: Parser,
     tree: Option<Tree>,
-    query: Query,
+    query: Arc<Query>,
     markdown_inline: Option<MarkdownInlineHighlighter>,
     spans: Vec<HighlightSpan>,
     max_end_prefix: Vec<usize>,
@@ -134,12 +268,31 @@ impl SyntaxHighlighter {
         parser
             .set_language(&grammar)
             .map_err(|error| format!("{} grammar: {error}", language.label()))?;
-        let query = Query::new(&grammar, &query_source(language)).map_err(|error| {
-            format!(
-                "{} highlight query failed to compile: {error}",
-                language.label()
-            )
-        })?;
+        static QUERIES: LazyLock<Mutex<HashMap<Language, Arc<Query>>>> =
+            LazyLock::new(Default::default);
+        let cached = QUERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+            .cloned();
+        let query = if let Some(query) = cached {
+            query
+        } else {
+            let query = Arc::new(Query::new(&grammar, &query_source(language)).map_err(
+                |error| {
+                    format!(
+                        "{} highlight query failed to compile: {error}",
+                        language.label()
+                    )
+                },
+            )?);
+            QUERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(language)
+                .or_insert(query)
+                .clone()
+        };
         let markdown_inline = if language == Language::Markdown {
             Some(MarkdownInlineHighlighter::new()?)
         } else {
@@ -158,6 +311,89 @@ impl SyntaxHighlighter {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// Ranges come from the same UTF-8 revision as the rendered highlights.
+    pub fn next_error(&self, after: usize) -> Option<Range<usize>> {
+        let root = self.tree.as_ref()?.root_node();
+        if !root.has_error() {
+            return None;
+        }
+        let mut cursor = root.walk();
+        let mut first = None;
+        loop {
+            let node = cursor.node();
+            if node.is_error() || node.is_missing() {
+                if node.start_byte() > after {
+                    return Some(node.byte_range());
+                }
+                first.get_or_insert(node.byte_range());
+            }
+            if node.has_error() && cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return first;
+                }
+            }
+        }
+    }
+
+    /// Best-effort same-file navigation without starting a language server.
+    pub fn definition(&self, text: &str, at: usize) -> Option<Range<usize>> {
+        let root = self.tree.as_ref()?.root_node();
+        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let start = text
+            .get(..at)?
+            .rfind(|c| !is_word(c))
+            .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+        let end = at + text[at..].find(|c| !is_word(c)).unwrap_or(text.len() - at);
+        let name = &text[start..end];
+        if name.is_empty() {
+            return None;
+        }
+        let mut cursor = root.walk();
+        let mut preceding = None;
+        loop {
+            let node = cursor.node();
+            let kind = node.kind();
+            if (kind.ends_with("_declaration")
+                || kind.ends_with("_definition")
+                || kind.ends_with("_item")
+                || matches!(
+                    kind,
+                    "variable_declarator"
+                        | "function_signature"
+                        | "assignment"
+                        | "class"
+                        | "method"
+                        | "function"
+                        | "type_spec"
+                        | "const_spec"
+                        | "short_var_declaration"
+                ))
+                && let Some(id) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("pattern"))
+                    .or_else(|| node.child_by_field_name("left"))
+                    .or_else(|| node.child_by_field_name("declarator"))
+                && text.get(id.byte_range()) == Some(name)
+            {
+                if id.start_byte() >= start {
+                    return preceding.or_else(|| Some(id.byte_range()));
+                }
+                preceding = Some(id.byte_range());
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return preceding;
+                }
+            }
+        }
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -220,6 +456,12 @@ impl SyntaxHighlighter {
         if let Some(markdown_inline) = &mut self.markdown_inline {
             collect_markdown_inline_spans(markdown_inline, tree, text, &mut spans);
         }
+        if matches!(
+            self.language,
+            Language::Html | Language::Svelte | Language::Vue | Language::Markdown
+        ) {
+            embedded_spans(tree, text, &mut spans);
+        }
         self.spans = resolve_captured_overlaps(spans);
         let mut maximum_end = 0;
         self.max_end_prefix.extend(self.spans.iter().map(|span| {
@@ -274,11 +516,13 @@ fn capture_kind(name: &str) -> Option<HighlightKind> {
     }
 
     match name.split('.').next().unwrap_or(name) {
-        "keyword" => Some(HighlightKind::Keyword),
+        "keyword" | "conditional" | "repeat" | "exception" | "include" | "storageclass" => {
+            Some(HighlightKind::Keyword)
+        }
         "string" | "escape" | "character" => Some(HighlightKind::String),
         "comment" => Some(HighlightKind::Comment),
-        "number" => Some(HighlightKind::Number),
-        "function" => Some(HighlightKind::Function),
+        "number" | "float" => Some(HighlightKind::Number),
+        "function" | "method" => Some(HighlightKind::Function),
         "type" | "tag" | "module" | "namespace" | "constructor" => Some(HighlightKind::Type),
         "macro" => Some(HighlightKind::Macro),
         "attribute" | "property" | "label" => Some(HighlightKind::Attribute),
@@ -380,6 +624,8 @@ fn query_source(language: Language) -> String {
         ]),
         Language::Java => join_queries(&[tree_sitter_java::HIGHLIGHTS_QUERY]),
         Language::CSharp => join_queries(&[tree_sitter_c_sharp::HIGHLIGHTS_QUERY]),
+        Language::Vue => "(tag_name) @tag (attribute_name) @attribute (quoted_attribute_value) @string (comment) @comment (directive_name) @keyword (directive_value) @attribute (interpolation) @function".into(),
+        Language::Dockerfile => tree_sitter_containerfile::HIGHLIGHTS_QUERY.to_owned(),
         Language::Html => join_queries(&[
             tree_sitter_html::HIGHLIGHTS_QUERY,
             "(quoted_attribute_value) @string",
@@ -389,6 +635,33 @@ fn query_source(language: Language) -> String {
         Language::Toml => join_queries(&[tree_sitter_toml_ng::HIGHLIGHTS_QUERY]),
         Language::Yaml => join_queries(&[tree_sitter_yaml::HIGHLIGHTS_QUERY]),
         Language::Markdown => join_queries(&[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK]),
+        Language::Bash => tree_sitter_bash::HIGHLIGHT_QUERY.to_owned(),
+        Language::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Php => tree_sitter_php::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Kotlin => include_str!("queries/kotlin.scm").to_owned(),
+        Language::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Lua => tree_sitter_lua::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Scala => tree_sitter_scala::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Haskell => tree_sitter_haskell::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Elixir => tree_sitter_elixir::HIGHLIGHTS_QUERY.to_owned(),
+        Language::PowerShell => tree_sitter_powershell::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Xml => tree_sitter_xml::XML_HIGHLIGHT_QUERY.to_owned(),
+        Language::Svelte => join_queries(&[
+            tree_sitter_svelte_ng::HIGHLIGHTS_QUERY,
+            "(tag_name) @tag (attribute_name) @attribute (quoted_attribute_value) @string (comment) @comment",
+        ]),
+        Language::Zig => tree_sitter_zig::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Hcl => include_str!("queries/hcl.scm").to_owned(),
+        Language::R => tree_sitter_r::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Make => tree_sitter_make::HIGHLIGHTS_QUERY.to_owned(),
+        Language::CMake => tree_sitter_cmake::HIGHLIGHTS_QUERY.to_owned(),
+        Language::ObjectiveC => tree_sitter_objc::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Julia => include_str!("queries/julia.scm").to_owned(),
+        Language::Nix => tree_sitter_nix::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Graphql => include_str!("queries/graphql.scm").to_owned(),
+        Language::Ini => tree_sitter_ini::HIGHLIGHTS_QUERY.to_owned(),
+        Language::Groovy => include_str!("queries/groovy.scm").to_owned(),
     }
 }
 
@@ -421,6 +694,16 @@ fn collect_query_spans(
             continue;
         };
         let node = capture.node;
+        if node.kind() == "fenced_code_block" {
+            let mut cursor = node.walk();
+            if node.named_children(&mut cursor).any(|n| {
+                n.kind() == "info_string"
+                    && fence_language(&text[n.byte_range()])
+                        .is_some_and(|lang| lang != Language::Markdown)
+            }) {
+                continue;
+            }
+        }
         let start = offset + node.start_byte();
         let end = offset + node.end_byte();
         if start < end {
@@ -431,6 +714,96 @@ fn collect_query_spans(
                 },
                 specificity: capture_specificity(name),
             });
+        }
+    }
+}
+
+fn fence_language(info: &str) -> Option<Language> {
+    let tag = info.split_whitespace().next()?.to_ascii_lowercase();
+    match tag.as_str() {
+        "rust" => Some(Language::Rust),
+        "python" => Some(Language::Python),
+        "javascript" | "node" => Some(Language::JavaScript),
+        "typescript" => Some(Language::TypeScript),
+        "ruby" => Some(Language::Ruby),
+        "csharp" | "c#" => Some(Language::CSharp),
+        "c++" => Some(Language::Cpp),
+        "shell" | "console" => Some(Language::Bash),
+        "powershell" => Some(Language::PowerShell),
+        "kotlin" => Some(Language::Kotlin),
+        _ => Language::from_path(Path::new(&format!("block.{tag}"))),
+    }
+}
+
+fn embedded_spans(tree: &Tree, text: &str, spans: &mut Vec<CapturedSpan>) {
+    let mut parsers = HashMap::<Language, SyntaxHighlighter>::new();
+    let mut cursor = tree.walk();
+    let mut blocks = 0;
+    loop {
+        let node = cursor.node();
+        if matches!(node.kind(), "raw_text" | "code_fence_content")
+            && let Some(parent) = node.parent()
+        {
+            let range = node.byte_range();
+            let lang = match parent.kind() {
+                "script_element" => {
+                    let start = text[parent.start_byte()..range.start].to_ascii_lowercase();
+                    if start.contains("application/json") || start.contains("ld+json") {
+                        Some(Language::Json)
+                    } else if start.contains("typescript")
+                        || start.contains("\"ts\"")
+                        || start.contains("'ts'")
+                    {
+                        Some(Language::TypeScript)
+                    } else {
+                        Some(Language::JavaScript)
+                    }
+                }
+                "style_element" => Some(Language::Css),
+                "fenced_code_block" => {
+                    let mut children = parent.walk();
+                    parent
+                        .named_children(&mut children)
+                        .find(|n| n.kind() == "info_string")
+                        .and_then(|n| fence_language(&text[n.byte_range()]))
+                }
+                _ => None,
+            };
+            if let Some(lang) = lang
+                && lang != Language::Markdown
+                && !range.is_empty()
+            {
+                let syntax = match parsers.entry(lang) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => SyntaxHighlighter::new(lang)
+                        .ok()
+                        .map(|syntax| e.insert(syntax)),
+                };
+                let source = &text[range.clone()];
+                if let Some(syntax) = syntax
+                    && let Some(parsed) = syntax.parser.parse(source, None)
+                {
+                    collect_query_spans(
+                        &syntax.query,
+                        parsed.root_node(),
+                        source,
+                        range.start,
+                        spans,
+                    );
+                    blocks += 1;
+                    if blocks >= 512 {
+                        return;
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
         }
     }
 }
@@ -650,6 +1023,124 @@ fn point_at(text: &str, offset: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_languages_compile_highlight_and_reparse() {
+        let fixtures = [
+            (
+                "app.vue",
+                Language::Vue,
+                "<template><p>Hello</p></template>",
+            ),
+            (
+                "Dockerfile.prod",
+                Language::Dockerfile,
+                "FROM alpine:3.20\nRUN echo ok\n",
+            ),
+            ("demo.sh", Language::Bash, "echo \"hello\" # ok"),
+            ("demo.rb", Language::Ruby, "def hello\n  puts \"ok\"\nend"),
+            (
+                "demo.php",
+                Language::Php,
+                "<?php function hello() { return 12; }",
+            ),
+            ("demo.kt", Language::Kotlin, "fun hello() = 42 // hi"),
+            (
+                "demo.swift",
+                Language::Swift,
+                "func hello() -> Int { return 42 }",
+            ),
+            ("demo.lua", Language::Lua, "local x = 42 -- hello"),
+            ("demo.scala", Language::Scala, "object App { val x = 1 }"),
+            (
+                "demo.hs",
+                Language::Haskell,
+                "main = putStrLn \"Hello\" -- test",
+            ),
+            (
+                "demo.ex",
+                Language::Elixir,
+                "defmodule Foo do\n def hi(), do: \"Hello\"\nend",
+            ),
+            (
+                "demo.ps1",
+                Language::PowerShell,
+                "function Test-A { Write-Output \"Hello\" }",
+            ),
+            (
+                "demo.sql",
+                Language::Sql,
+                "SELECT name FROM users WHERE id = 42;",
+            ),
+            (
+                "demo.xml",
+                Language::Xml,
+                "<root name=\"hello\">text</root>",
+            ),
+            (
+                "demo.svelte",
+                Language::Svelte,
+                "<h1 class=\"title\">Hello</h1>",
+            ),
+            (
+                "demo.zig",
+                Language::Zig,
+                "pub fn main() void { const x = 42; }",
+            ),
+            (
+                "demo.hcl",
+                Language::Hcl,
+                "variable \"name\" { default = 42 }",
+            ),
+            ("demo.r", Language::R, "add <- function(x) x + 1 # number"),
+            ("demo.mk", Language::Make, "all:\n\techo hello\n# comment"),
+            ("demo.cmake", Language::CMake, "project(Example)\n# test"),
+            (
+                "demo.m",
+                Language::ObjectiveC,
+                "@interface Example : NSObject\n@end\n// hello",
+            ),
+            (
+                "demo.jl",
+                Language::Julia,
+                "function hello()\n  return 42\nend",
+            ),
+            ("demo.nix", Language::Nix, "let name = \"hello\"; in name"),
+            (
+                "demo.graphql",
+                Language::Graphql,
+                "type Query { hello: String }",
+            ),
+            ("demo.ini", Language::Ini, "[app]\nname = hello\n; test"),
+            (
+                "demo.groovy",
+                Language::Groovy,
+                "class Demo { def hello() { return 42 } }",
+            ),
+        ];
+        let mut errors = Vec::new();
+        for (file, lang, text) in fixtures {
+            assert_eq!(Language::from_path(Path::new(file)), Some(lang));
+            let mut highlighter = match SyntaxHighlighter::new(lang) {
+                Ok(h) => h,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            highlighter.set_text(text);
+            if highlighter.spans().is_empty() {
+                errors.push(format!("{lang:?}: no spans"));
+            }
+            assert_sorted_non_overlapping(&highlighter);
+            let edited = format!("{text}\n");
+            highlighter.replace_range(text, &edited, text.len()..text.len(), "\n");
+            let spans = highlighter.spans().to_vec();
+            highlighter.set_text(&edited);
+            assert_eq!(highlighter.spans(), spans, "{lang:?}");
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
 
     #[test]
     fn detects_popular_languages() {
@@ -1313,6 +1804,54 @@ fn main() {}
                 .iter()
                 .any(|span| span.kind == HighlightKind::String)
         );
+    }
+
+    #[test]
+    fn embedded_code_keeps_its_own_tokens() {
+        for (language, source, token) in [
+            (Language::Markdown, "~~~rust\nfn demo(){}\n~~~", "fn"),
+            (
+                Language::Vue,
+                "<script lang=\"ts\">const x:number=1;</script>",
+                "const",
+            ),
+            (
+                Language::Svelte,
+                "<script>const text = 'λ'</script>",
+                "const",
+            ),
+            (
+                Language::Html,
+                "<script>function run(){}</script>",
+                "function",
+            ),
+            (Language::Html, "<style>.a {color: red;}</style>", "color"),
+        ] {
+            let mut parser = SyntaxHighlighter::new(language).unwrap();
+            parser.set_text(source);
+            assert!(
+                parser
+                    .spans()
+                    .iter()
+                    .any(|s| &source[s.range.clone()] == token && s.kind != HighlightKind::String),
+                "{language:?} {:?}",
+                parser.spans()
+            );
+        }
+    }
+
+    #[test]
+    fn navigation_uses_the_current_syntax_tree() {
+        let mut highlighter = SyntaxHighlighter::new(Language::Rust).unwrap();
+        let text = "fn sum() {} fn main(){/* λ */ sum();}";
+        highlighter.set_text(text);
+        assert_eq!(
+            highlighter.definition(text, text.rfind("sum").unwrap() + 1),
+            Some(3..6)
+        );
+        assert!(highlighter.next_error(0).is_none());
+        highlighter.set_text("fn broken( {");
+        assert!(highlighter.next_error(0).is_some());
     }
 
     #[test]
