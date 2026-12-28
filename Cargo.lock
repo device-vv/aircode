@@ -66,8 +66,11 @@ dependencies = [
 name = "aircode-agent"
 version = "0.3.8"
 dependencies = [
+ "aircode-ai",
  "aircode-core",
+ "aircode-history",
  "serde_json",
+ "sha2 0.10.9",
  "similar",
  "tokio",
  "tokio-util",
@@ -103,6 +106,19 @@ dependencies = [
  "aircode-ui",
  "embed-resource",
  "wayland-client",
+]
+
+[[package]]
+name = "aircode-cli"
+version = "0.3.8"
+dependencies = [
+ "aircode-agent",
+ "aircode-ai",
+ "aircode-history",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

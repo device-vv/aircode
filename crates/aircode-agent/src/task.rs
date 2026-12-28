@@ -1,4 +1,4 @@
-//! Pure task-checkpoint helpers for small-model project work.
+//! Shared task memory and progress tracking for small-model project work.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -328,7 +328,7 @@ fn pending_label(call: &ToolCall) -> String {
     truncate_utf8(&label, MAX_PENDING_BYTES)
 }
 
-pub(crate) fn is_risky_pending(pending: &str) -> bool {
+pub fn is_risky_pending(pending: &str) -> bool {
     let tool = pending.split_whitespace().next().unwrap_or("");
     !matches!(
         tool,

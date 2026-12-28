@@ -9,15 +9,15 @@
 
 ## English
 
-AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.7** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
+AIRcode combines a native GPUI editor, a project explorer, Tree-sitter syntax highlighting, and direct streaming AI integrations. Version **0.3.8** provides unsigned portable builds for Windows x86_64, Linux x86_64, and macOS arm64.
 
 The built-in agent connects directly to providers. AIRcode stores its saved API keys in the operating system's credential store.
 
-### Desktop preview from source
+### Editor and terminal agents
 
-These features are newer than the v0.3.7 downloads below.
+Each archive includes a graphical editor and a console runner.
 
-The local Linux x86_64 preview targets Ubuntu 24.04 with a working Vulkan driver. If `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` and `libxcb-xkb1`. When the Wayland compositor is incompatible, AIRcode uses X11 if the session provides it.
+The Linux release is built on Ubuntu 22.04. The graphical editor requires a working Vulkan driver. If `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` and `libxcb-xkb1`. When the Wayland compositor is incompatible, AIRcode uses X11 if the session provides it.
 
 1. Open a trusted folder or start with `aircode --project my-project`. A directory and individual files can also be passed as positional arguments.
 2. Press **Ctrl+Shift+A** (**⌘⇧A** on macOS) or click **CLI agents**. Installed clients appear first. Choose a client to start it in a separate interactive terminal at the project root. Use **Choose executable…** for another trusted program installed outside the project. AIRcode searches absolute PATH entries and common install directories.
@@ -27,26 +27,41 @@ The launcher recognizes Claude Code (`claude`), Codex (`codex`), Antigravity CLI
 
 For the built-in agent, **Auto run → Unattended** enables project edits and selected checks without repeated prompts. Restricted actions are skipped and reported to the model. Enable this only for trusted projects and providers. Builds and tests run project code. Network trust, task limits and manual stop remain in effect.
 
-The preview includes 43 syntax modes. Use **Ctrl+P** to find files by path or commands, **Ctrl+F/H** to find or replace, **Ctrl+G** to go to a line, and **Ctrl+Space** to request AI completion when enabled. Use ⌘ instead of Ctrl on macOS except for Ctrl+Space. **F8** visits syntax errors and **F12** looks for a definition in the current file using the syntax tree. These shortcuts do not provide full language-server diagnostics.
+The editor includes 43 syntax modes. Use **Ctrl+P** to find files by path or commands, **Ctrl+F/H** to find or replace, **Ctrl+G** to go to a line, and **Ctrl+Space** to request AI completion when enabled. Use ⌘ instead of Ctrl on macOS except for Ctrl+Space. **F8** visits syntax errors and **F12** looks for a definition in the current file using the syntax tree. These shortcuts do not provide full language-server diagnostics.
 
-### Download v0.3.7
+### Run the built-in agent without a window
 
-Choose your archive on the [v0.3.7 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.7).
+Use the saved provider or specify a saved profile with `--profile ALIAS`. The console uses the same OS credential store. In PowerShell, run `.\aircode-cli.exe` from the extracted directory. In Linux and macOS use `./aircode-cli`. The following examples assume the executable is on PATH.
+
+```sh
+aircode-cli run --project . "Review the project and explain the main entry points"
+aircode-cli run --project . --auto --check "cargo test" "Fix the failing tests"
+```
+
+By default the agent can read project files and send their contents to your provider. Use `--auto` only with trusted projects. It enables edits and [selected project checks](crates/aircode-agent/src/project_checks.rs) with your user permissions. A failed required check is returned to the model for up to two repair attempts. Use `--max-steps N` to cap model tool calls at 1–512. Pass `-` as the task to read UTF-8 from stdin. Each CLI invocation starts a separate task, without sharing the desktop chat.
+
+For a custom API, set `AIRCODE_API_KEY` in the process environment and pass both `--base-url URL` and `--model ID`. A local server that ignores authentication can use a dummy value. For HTTP, explicitly pass the exact origin, e.g. `--allow-http http://localhost:1234`. HTTP exposes request data and the key. For self-signed HTTPS, verify the certificate independently before using `--trust-sha256 FINGERPRINT`.
+
+Progress goes to stderr, the final answer to stdout. Exit codes are 0 for completion, 1 for an error, 2 for invalid arguments, 3 for blocked or unverified work, and 130 for Ctrl+C. Changes already written remain on disk. A successful exit confirms the agent's completion signal and any required check. It cannot certify that every requirement was met.
+
+### Download v0.3.8
+
+Choose your archive on the [v0.3.8 release page](https://github.com/device-vv/aircode/releases/tag/v0.3.8).
 
 - `aircode-windows-x86_64.zip` — extract and run `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — extract and run `./aircode` on a Linux x86_64 desktop with the same fontconfig, FreeType, Wayland, and X11 libraries used by CI.
 - `aircode-macos-arm64.tar.gz` — extract and run `./aircode` on Apple-silicon macOS.
 
-Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow runs automated tests on all three platforms. The Linux and macOS desktop interfaces have not been manually verified for 0.3.7.
+Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rust is not required. Windows SmartScreen may ask for confirmation. The release workflow runs automated tests on all three platforms. Linux startup was checked with WSLg. The macOS desktop interface has not been tested manually.
 
-### Features in v0.3.7
+### Features in v0.3.8
 
 - [API connection permissions](#api-connection-permissions) let you approve HTTP or a specific self-signed HTTPS certificate for the current window.
 - [Auto run](#auto-run) lets the agent edit files and run selected checks in a trusted project, with progress updates in chat.
 - [Automatic context sizing](#small-local-models) reads the model's limit from an OpenAI-compatible server and adjusts the budget after context errors.
 - Open a complete project folder with a lazy file tree and filesystem change watching.
 - Open, edit, and save UTF-8 files, with Unicode selection, Windows IME input, clipboard, undo/redo, and unsaved-change confirmation.
-- Tree-sitter highlighting for Rust, Python, Dart/Flutter, JavaScript, TypeScript, Go, C, C++, Java, C#, HTML, CSS, JSON, TOML, YAML, and Markdown. Only visible lines are rendered. Project markers distinguish Rust, Python, Dart, and Flutter projects; syntax highlighting does not imply LSP support.
+- Tree-sitter highlighting for Rust, Python, Dart/Flutter, JavaScript, TypeScript, TSX, Go, C, C++, Java, C#, HTML, Vue, Dockerfile, CSS, JSON, TOML, YAML, Markdown, Bash, Ruby, PHP, Kotlin, Swift, Lua, Scala, Haskell, Elixir, PowerShell, SQL, XML, Svelte, Zig, HCL, R, Make, CMake, Objective-C, Julia, Nix, GraphQL, INI, Groovy.
 - File tabs and an integrated project terminal. The terminal uses the system shell; use Ctrl+Shift+V (Command+V on macOS) to paste.
 - Optional AI inline completion: enable it in AI settings, press Tab to accept a suggestion or Escape to dismiss it. When enabled, code around the cursor is sent to the selected provider and may incur charges.
 - Chat and draft are saved per project. Clearing a conversation requires confirmation. Large conversations may be sent to the configured provider for automatic summarization; the visible history remains available.
@@ -66,7 +81,7 @@ Each archive has a `.sha256` file. The builds are **unsigned** and portable. Rus
 - Three permission modes: **Ask every action**, **Ask important only**, and **Full access**. Approval includes bounded arguments, proposed write content, and a diff. An activity log records commands, tool calls, and bounded output.
 - Light and dark themes, native Kimi Code support, and custom OpenAI-compatible providers.
 
-Not included yet: LSP, debugging/DAP, Git operations, signed installers, and an OS-level command sandbox. Files larger than 16 MiB are rejected. Linux and macOS packages are built by CI but are not manually runtime-validated for this release.
+The current release has no LSP, DAP debugger, dedicated Git panel, signed installer or OS-level command sandbox. Files over 16 MiB are rejected.
 
 ### Agent permissions and safety
 
@@ -216,6 +231,7 @@ Use `Ctrl` on Windows/Linux and `Cmd` on macOS.
 crates/aircode-agent     Permission modes, sandboxed file tools, commands
 crates/aircode-ai        Providers, credentials, settings, HTTP and SSE
 crates/aircode-app       aircode.exe entry point and Windows resources
+crates/aircode-cli       Headless agent and command-line integration tests
 crates/aircode-core      Workspace state
 crates/aircode-editor    Unicode document, file I/O, undo/redo
 crates/aircode-i18n      English/Russian translations and locale detection
@@ -233,15 +249,15 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ## Русский
 
-AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.7** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
+AIRcode объединяет нативный GPUI-редактор, дерево проекта, подсветку Tree-sitter и прямые потоковые ИИ-интеграции. Версия **0.3.8** — неподписанные portable-сборки для Windows x86_64, Linux x86_64 и macOS arm64.
 
 Встроенный агент подключается напрямую к провайдерам. Сохранённые в AIRcode API-ключи хранятся в системном хранилище учётных данных.
 
-### Новые возможности в сборке из исходников
+### Редактор и агенты в терминале
 
-В опубликованные ниже архивы v0.3.7 эти изменения ещё не входят.
+В каждый архив входят графический редактор и консольный агент.
 
-Локальная сборка для Linux x86_64 рассчитана на Ubuntu 24.04 с работающим драйвером Vulkan. При ошибке загрузки `libxkbcommon-x11.so.0` установите пакеты `libxkbcommon-x11-0` и `libxcb-xkb1`. При несовместимой версии Wayland AIRcode переключается на X11, если он доступен.
+Сборка Linux x86_64 создаётся на Ubuntu 22.04. Для редактора нужен рабочий драйвер Vulkan. При ошибке загрузки `libxkbcommon-x11.so.0` установите пакеты `libxkbcommon-x11-0` и `libxcb-xkb1`. При несовместимой версии Wayland AIRcode переключается на X11, если он доступен.
 
 1. Откройте доверенную папку или запустите `aircode --project my-project`. Папку и отдельные файлы можно передавать и без флага.
 2. Нажмите **Ctrl+Shift+A** (**⌘⇧A** на macOS) или **Агенты CLI**. Найденные клиенты идут первыми. Выбранный агент откроется в отдельной интерактивной вкладке терминала в корне проекта. Если нужного клиента нет в списке, нажмите **Выбрать программу…** и укажите доверенный исполняемый файл вне проекта. AIRcode проверяет абсолютные пути в PATH и типовые каталоги установки.
@@ -253,24 +269,39 @@ AIRcode ищет Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`
 
 Доступны 43 режима подсветки. **Ctrl+P** ищет файлы по пути и команды, **Ctrl+F** открывает поиск, **Ctrl+H** — замену, **Ctrl+G** — переход к строке. **Ctrl+Space** запрашивает ИИ-подсказку при включённом автодополнении. На macOS используйте ⌘ вместо Ctrl, кроме Ctrl+Space. **F8** переходит к синтаксической ошибке, **F12** ищет определение в текущем файле по дереву разбора. Эти функции не заменяют полную диагностику языкового сервера.
 
-### Скачать v0.3.7
+### Запуск встроенного агента без окна
 
-Выберите архив для своей системы на [странице релиза v0.3.7](https://github.com/device-vv/aircode/releases/tag/v0.3.7).
+Используйте текущего провайдера редактора или сохранённый профиль через `--profile ИМЯ`. Ключ берётся из системного хранилища. В PowerShell запустите `.\aircode-cli.exe` из распакованной папки, на Linux и macOS — `./aircode-cli`. В примерах ниже утилита добавлена в PATH.
+
+```sh
+aircode-cli run --project . "Посмотри проект и объясни, с чего начинается выполнение"
+aircode-cli run --project . --auto --check "cargo test" "Исправь падающие тесты"
+```
+
+По умолчанию агент читает файлы и может передавать их содержимое провайдеру. В доверенном проекте `--auto` разрешает правки и [типовые проверки](crates/aircode-agent/src/project_checks.rs) с вашими правами. Если обязательная проверка не прошла, модель получит результат и до двух попыток исправить ошибку. Ограничьте число вызовов инструментов модели через `--max-steps N` от 1 до 512. Знак `-` вместо задачи включает чтение UTF-8 из stdin. Каждый запуск CLI начинает отдельное задание без истории из окна редактора.
+
+Для собственного API задайте `AIRCODE_API_KEY` в окружении процесса и передайте вместе `--base-url URL` и `--model ID`. Если локальный сервер игнорирует ключ, подойдёт фиктивное значение. Для HTTP явно укажите адрес без пути, например `--allow-http http://localhost:1234`. По HTTP запросы и ключ передаются открыто. Для самоподписанного HTTPS сверьте отпечаток с владельцем сервера перед использованием `--trust-sha256 ОТПЕЧАТОК`.
+
+Ход работы выводится в stderr, итоговый ответ в stdout. Код 0 означает завершение, 1 — ошибку, 2 — неверные аргументы, 3 — блокировку или неподтверждённый результат, 130 — остановку по Ctrl+C. Записанные изменения остаются на диске. Успешный код означает, что агент сообщил о завершении и заданная обязательная проверка прошла. Полноту реализации стоит проверить по изменениям.
+
+### Скачать v0.3.8
+
+Выберите архив для своей системы на [странице релиза v0.3.8](https://github.com/device-vv/aircode/releases/tag/v0.3.8).
 
 - `aircode-windows-x86_64.zip` — распакуйте и запустите `aircode.exe`.
 - `aircode-linux-x86_64.tar.gz` — распакуйте и запустите `./aircode` в Linux x86_64 с библиотеками fontconfig, FreeType, Wayland и X11, которые использует CI.
 - `aircode-macos-arm64.tar.gz` — распакуйте и запустите `./aircode` на macOS с Apple Silicon.
 
-Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Перед публикацией на всех трёх платформах запускаются автоматические тесты. Графический интерфейс Linux и macOS для версии 0.3.7 вручную не проверяли.
+Рядом с каждым архивом публикуется `.sha256`. Сборки **не подписаны**, portable, Rust не требуется. Windows SmartScreen может запросить подтверждение. Перед публикацией на всех трёх платформах запускаются автоматические тесты. Запуск в Linux проверен через WSLg. На macOS графический интерфейс вручную не проверяли.
 
-### Возможности v0.3.7
+### Возможности v0.3.8
 
 - В [окне подключения к API](#подключение-к-api) можно разрешить HTTP или подтвердить доверие к конкретному самоподписанному сертификату HTTPS.
 - В [автономном режиме](#автономная-работа) агент сам редактирует файлы, запускает типовые проверки в доверенном проекте и сообщает о ходе работы в чате.
 - [Автоопределение контекста](#небольшие-локальные-модели) запрашивает лимит модели у OpenAI-совместимого сервера и корректирует бюджет при переполнении.
 - Открытие всей папки проекта, ленивое дерево файлов и отслеживание изменений на диске.
 - Открытие, редактирование и сохранение UTF-8 файлов, Unicode-выделение, Windows IME, буфер обмена, undo/redo и подтверждение при потере изменений.
-- Подсветка Tree-sitter для Rust, Python, Dart/Flutter, JavaScript, TypeScript, Go, C, C++, Java, C#, HTML, CSS, JSON, TOML, YAML и Markdown. Отрисовываются только видимые строки. Маркеры проекта различают Rust, Python, Dart и Flutter; наличие подсветки не означает поддержку LSP.
+- Подсветка Tree-sitter для Rust, Python, Dart/Flutter, JavaScript, TypeScript, TSX, Go, C, C++, Java, C#, HTML, Vue, Dockerfile, CSS, JSON, TOML, YAML, Markdown, Bash, Ruby, PHP, Kotlin, Swift, Lua, Scala, Haskell, Elixir, PowerShell, SQL, XML, Svelte, Zig, HCL, R, Make, CMake, Objective-C, Julia, Nix, GraphQL, INI, Groovy.
 - Вкладки файлов и встроенный терминал проекта на системной оболочке. Вставка: Ctrl+Shift+V, на macOS — Command+V.
 - Подсказки кода ИИ можно включить в настройках: Tab принимает подсказку, Escape отменяет её. Код вокруг курсора отправляется выбранному провайдеру; запросы могут быть платными.
 - Чат и черновик сохраняются отдельно для каждого проекта. Полная очистка требует подтверждения. Большая переписка может автоматически отправляться провайдеру для сжатия; видимая история остаётся доступной.
@@ -290,7 +321,7 @@ AIRcode ищет Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`
 - Три режима: **Спрашивать каждое действие**, **Спрашивать только важное**, **Полный доступ**. Перед записью показываются ограниченные аргументы, предлагаемое содержимое и diff. Журнал содержит команды, вызовы и ограниченный вывод.
 - Светлая и тёмная темы, нативный Kimi Code и пользовательские OpenAI-совместимые провайдеры.
 
-Пока не входят: LSP, отладка/DAP, Git, подписанные установщики и песочница процессов ОС. Файлы больше 16 МиБ отклоняются. Linux- и macOS-пакеты собираются в CI, но их графический запуск вручную для этого релиза не проверялся.
+В этой версии нет LSP, отладчика DAP, отдельной панели Git, подписанного установщика и системной песочницы. Редактор открывает файлы до 16 МиБ.
 
 ### Разрешения и безопасность агента
 
@@ -440,6 +471,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 crates/aircode-agent     Разрешения, файловые инструменты, команды
 crates/aircode-ai        Провайдеры, ключи, настройки, HTTP и SSE
 crates/aircode-app       Точка входа и ресурсы Windows
+crates/aircode-cli       Консольный агент и интеграционные тесты
 crates/aircode-core      Состояние рабочего пространства
 crates/aircode-editor    Unicode-документ, файлы, undo/redo
 crates/aircode-i18n      Английский/русский и определение локали

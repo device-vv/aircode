@@ -1,3 +1,4 @@
+//! Shared tool protocol for the desktop and command-line runners.
 use std::{
     collections::{HashSet, VecDeque},
     ops::Range,

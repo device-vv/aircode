@@ -15,8 +15,10 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdout, Command},
 };
 
+pub mod agent_turn;
 mod output;
 mod project_checks;
+pub mod task;
 pub use output::{clear_command_logs, command_output_tool};
 pub use project_checks::{PROJECT_CHECKS, is_project_check};
 
@@ -684,6 +686,7 @@ impl AgentExecutor {
         };
         process
             .current_dir(&cwd)
+            .env_remove("AIRCODE_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

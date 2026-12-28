@@ -3,6 +3,7 @@ members = [
     "crates/aircode-agent",
     "crates/aircode-ai",
     "crates/aircode-app",
+    "crates/aircode-cli",
     "crates/aircode-core",
     "crates/aircode-editor",
     "crates/aircode-i18n",

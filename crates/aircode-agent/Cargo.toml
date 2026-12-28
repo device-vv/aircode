@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aircode-ai.workspace = true
+aircode-history.workspace = true
+sha2 = "0.10"
 aircode-core.workspace = true
 serde_json.workspace = true
 similar = "2.7.0"

@@ -1,0 +1,17 @@
+[package]
+name = "aircode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aircode-agent.workspace = true
+aircode-ai.workspace = true
+aircode-history.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
